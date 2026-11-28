@@ -1190,28 +1190,39 @@ namespace Slic3r
         if (get_selected_machine())
             return;
 
-        const std::string last_machine = m_restore_plate_machine.empty() ? get_user_last_machine() : m_restore_plate_machine;
-        if (!m_restore_plate_machine.empty() && wxTheApp) {
-            const auto* plate = GUI::selected_print_plate(GUI::wxGetApp().plater());
-            if (!plate || !plate->printer_profile().assigned() ||
-                plate->printer_profile().physical_printer_id != m_restore_plate_machine) {
+        const auto agent_id = get_current_printer_agent_id();
+        const GUI::PartPlate* plate = wxTheApp ? GUI::selected_print_plate(GUI::wxGetApp().plater()) : nullptr;
+        const bool assigned = plate && plate->printer_profile().assigned();
+
+        std::string last_machine = m_restore_plate_machine;
+        // An assigned Bambu plate restores only its own physical binding.
+        if (assigned && agent_id == BBL_PRINTER_AGENT_ID) {
+            const auto& bound_machine = plate->printer_profile().physical_printer_id;
+            if (!last_machine.empty() && last_machine != bound_machine) {
+                m_restore_last_machine = false;
                 m_restore_plate_machine.clear();
                 return;
             }
-        }
-        auto machines = get_my_machine_list(get_current_printer_agent_id());
-        const auto found = machines.find(last_machine);
-        if (last_machine.empty() || found == machines.end() || !found->second)
+            last_machine = bound_machine;
+        } else if (!last_machine.empty() && wxTheApp) {
+            m_restore_last_machine = false;
+            m_restore_plate_machine.clear();
             return;
-        if (wxTheApp && get_current_printer_agent_id() == BBL_PRINTER_AGENT_ID) {
-            auto& app = GUI::wxGetApp();
-            const auto* plate = GUI::selected_print_plate(app.plater());
-            if (plate && plate->printer_profile().assigned() && app.preset_bundle) {
-                if (GUI::plate_device_compatibility(plate->printer_profile(), *app.preset_bundle, *found->second) ==
-                    GUI::PlateDeviceCompatibility::Incompatible)
-                    return;
-            }
+        } else if (last_machine.empty()) {
+            last_machine = get_user_last_machine();
         }
+        if (last_machine.empty())
+            return;
+
+        const auto machines = get_my_machine_list(agent_id);
+        const auto found = machines.find(last_machine);
+        if (found == machines.end() || !found->second)
+            return;
+        if (assigned && agent_id == BBL_PRINTER_AGENT_ID && GUI::wxGetApp().preset_bundle &&
+            GUI::plate_device_compatibility(plate->printer_profile(), *GUI::wxGetApp().preset_bundle, *found->second) ==
+                GUI::PlateDeviceCompatibility::Incompatible)
+            return;
+
         set_selected_machine(last_machine);
     }
 
@@ -1226,9 +1237,10 @@ namespace Slic3r
 
     void DeviceManager::restore_plate_machine(const std::string& dev_id)
     {
-        m_restore_last_machine = true;
+        m_restore_last_machine = !dev_id.empty();
         m_restore_plate_machine = dev_id;
-        load_last_machine();
+        if (m_restore_last_machine)
+            load_last_machine();
     }
 
     void DeviceManager::OnMachineBindStateChanged(MachineObject* obj, const std::string& new_state)
