@@ -296,6 +296,22 @@ TEST_CASE("A plate restore does not fall back to another remembered device", "[D
     CHECK(manager.get_selected_machine() == nullptr);
 }
 
+TEST_CASE("Switching to an unbound plate cancels a pending printer restore", "[DeviceManager][integration]")
+{
+    ScopedAppConfig app_config;
+    auto agent = std::make_shared<TestPrinterAgent>(BBL_PRINTER_AGENT_ID);
+    NetworkAgent network(nullptr, agent);
+    network.set_printer_agent(agent);
+    DeviceManager manager(&network, false, &app_config.config);
+
+    manager.restore_plate_machine("bound-device");
+    REQUIRE(manager.has_pending_last_machine_restore());
+
+    manager.restore_plate_machine("");
+    CHECK_FALSE(manager.has_pending_last_machine_restore());
+    CHECK(manager.get_selected_machine() == nullptr);
+}
+
 TEST_CASE("A CA file stays with the agent that saved it when a device is rebound", "[DeviceManager][integration]")
 {
     ScopedAppConfig app_config;
