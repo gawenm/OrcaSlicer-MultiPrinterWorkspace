@@ -96,6 +96,12 @@ TEST_CASE("Assigned plates use the installed printer preset for networking", "[p
     CHECK(plate_printer_agent_id(&ender, bundle) == MOONRAKER_PRINTER_AGENT_ID);
     CHECK(plate_print_host_device_id(*ender_config) == "ender.example.test");
 
+    belt.config.set_deserialize_strict("printer_connection_mode", "print_host");
+    CHECK(plate_printer_agent_id(&belt, bundle) == ORCA_PRINTER_AGENT_ID);
+    CHECK(plate_printer_agent_id(&ender, bundle) == MOONRAKER_PRINTER_AGENT_ID);
+    belt.config.set_deserialize_strict("printer_connection_mode", "printer_agent");
+    CHECK(plate_printer_agent_id(&belt, bundle) == MOONRAKER_PRINTER_AGENT_ID);
+
     bundle.printers.select_preset_by_name("Test Ender", true);
     auto& edited = bundle.printers.get_edited_preset().config;
     edited.opt_string("print_host", true) = "new-ender.example.test";

@@ -4352,6 +4352,21 @@ std::string GUI_App::canonical_printer_agent_id(const std::string& picked_id)
     return picked_id == resolve_printer_agent_id("") ? std::string() : picked_id;
 }
 
+bool GUI_App::use_printer_agents()
+{
+    if (preset_bundle) {
+        const auto* plate = selected_print_plate(plater());
+        const auto& config = plate && plate->printer_profile().assigned() ?
+            plate->printer_profile().config : preset_bundle->printers.get_edited_preset().config;
+        if (config.has("printer_connection_mode") && preset_bundle->get_vendor_type(config) != VendorType::Marlin_BBL) {
+            const auto mode = config.opt_enum<PrinterConnectionMode>("printer_connection_mode");
+            if (mode != PrinterConnectionMode::Inherit)
+                return mode == PrinterConnectionMode::PrinterAgent;
+        }
+    }
+    return app_config->get_bool("use_printer_agents");
+}
+
 void GUI_App::switch_printer_agent()
 {
     if (!m_agent || !preset_bundle) {

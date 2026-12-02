@@ -3926,7 +3926,7 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
 
     auto p_mainframe = wxGetApp().mainframe;
     auto cfg = preset_bundle.printers.get_edited_preset().config;
-    const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");
+    const bool use_printer_agents = wxGetApp().use_printer_agents();
     const bool use_native_device_tab = preset_bundle.use_bbl_device_tab() || use_printer_agents;
     const auto* plate = selected_print_plate(p->plater);
     const bool assigned = plate && plate->printer_profile().assigned();
@@ -3965,7 +3965,7 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
             const auto host_type = cfg.option<ConfigOptionEnum<PrintHostType>>("host_type")->value;
             if (cfg.has("printhost_apikey") && (host_type != htSimplyPrint))
                 apikey = cfg.opt_string("printhost_apikey");
-            print_btn_type = (preset_bundle.is_bbl_vendor() || wxGetApp().app_config->get_bool("use_printer_agents"))
+            print_btn_type = (preset_bundle.is_bbl_vendor() || wxGetApp().use_printer_agents())
                                  ? MainFrame::PrintSelectType::ePrintPlate
                                  : MainFrame::PrintSelectType::eSendGcode;
         }
@@ -4313,7 +4313,7 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
     const bool is_dual_extruder = extruder_variants->size() == 2;
     // why: agent mode drives the native device tab, so the sidebar lays out like BBL
     // (no physical-printer connect button).
-    p->layout_printer((plate_config ? is_bambu : bundle.use_bbl_network()) || wxGetApp().app_config->get_bool("use_printer_agents"),
+    p->layout_printer((plate_config ? is_bambu : bundle.use_bbl_network()) || wxGetApp().use_printer_agents(),
                       isBBL && is_dual_extruder, plate_config, is_bambu);
 
     // Update nozzle titles from printer config (e.g. "Main Nozzle" / "Auxiliary Nozzle" for N6)
@@ -14634,7 +14634,7 @@ void Plater::priv::on_action_print_plate(SimpleEvent&)
             open_machine_select_dialog(partplate_list.get_curr_plate_index());
         return;
     }
-    if (preset_bundle.use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents")) {
+    if (preset_bundle.use_bbl_network() || wxGetApp().use_printer_agents()) {
         open_machine_select_dialog(partplate_list.get_curr_plate_index());
     } else {
         q->send_gcode_legacy(PLATE_CURRENT_IDX, nullptr);
@@ -14750,7 +14750,7 @@ void Plater::priv::on_tab_selection_changing(wxBookCtrlEvent& e)
         auto& bundle = *wxGetApp().preset_bundle;
         const bool is_bambu = plate && plate->printer_profile().assigned() ?
             plate_printer_agent_id(plate, bundle) == BBL_PRINTER_AGENT_ID :
-            bundle.is_bbl_vendor() && !wxGetApp().app_config->get_bool("use_printer_agents");
+            bundle.is_bbl_vendor() && !wxGetApp().use_printer_agents();
         if (is_bambu && !Slic3r::NetworkAgent::is_network_module_loaded()) {
             e.Veto();
             BOOST_LOG_TRIVIAL(info) << boost::format("skipped tab switch from %1% to %2%, lack of network plugins") % old_sel % new_sel;
@@ -14806,7 +14806,7 @@ void Plater::priv::on_action_print_all(SimpleEvent&)
     }
 
     PresetBundle& preset_bundle = *wxGetApp().preset_bundle;
-    if (preset_bundle.use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents")) {
+    if (preset_bundle.use_bbl_network() || wxGetApp().use_printer_agents()) {
         open_machine_select_dialog(PLATE_ALL_IDX);
     } else {
         q->send_gcode_legacy(PLATE_ALL_IDX, nullptr);

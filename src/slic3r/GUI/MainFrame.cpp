@@ -905,7 +905,7 @@ bool MainFrame::handle_global_shortcut(const KeyChord& chord)
         m_print_enable = get_enable_print_status();
         m_print_btn->Enable(m_print_enable);
         if (m_print_enable) {
-            if (wxGetApp().preset_bundle->use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents"))
+            if (wxGetApp().preset_bundle->use_bbl_network() || wxGetApp().use_printer_agents())
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_PRINT_PLATE));
             else
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SEND_GCODE));
@@ -1679,7 +1679,7 @@ void MainFrame::show_device() {
     const bool assigned = plate && plate->printer_profile().assigned();
     const auto agent_id = assigned ? plate_printer_agent_id(plate, bundle) : std::string{};
     const bool use_bambu_device_tab = assigned ? agent_id == BBL_PRINTER_AGENT_ID : bundle.use_bbl_device_tab();
-    const bool use_printer_agents = app.app_config->get_bool("use_printer_agents") &&
+    const bool use_printer_agents = app.use_printer_agents() &&
         (!assigned || (!agent_id.empty() && agent_id != ORCA_PRINTER_AGENT_ID && !use_bambu_device_tab));
     const bool should_use_native = use_bambu_device_tab || use_printer_agents;
 
@@ -2248,7 +2248,7 @@ std::vector<MainFrame::PrintSelectType> MainFrame::available_print_actions() con
 
     std::vector<PrintSelectType> actions;
     const auto preset_bundle      = wxGetApp().preset_bundle;
-    const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");
+    const bool use_printer_agents = wxGetApp().use_printer_agents();
 
     if (preset_bundle && !preset_bundle->is_bbl_vendor() && !use_printer_agents) {
         // ThirdParty actions
@@ -4688,7 +4688,7 @@ void MainFrame::load_printer_url()
     PresetBundle &preset_bundle = *wxGetApp().preset_bundle;
     const auto* plate = selected_print_plate(m_plater);
     const bool assigned = plate && plate->printer_profile().assigned();
-    if (!assigned && preset_bundle.use_bbl_device_tab() && !wxGetApp().app_config->get_bool("use_printer_agents"))
+    if (!assigned && preset_bundle.use_bbl_device_tab() && !wxGetApp().use_printer_agents())
         return;
 
     const auto* local_config = plate_print_host_config(plate, preset_bundle);

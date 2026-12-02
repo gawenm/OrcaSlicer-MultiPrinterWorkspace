@@ -135,6 +135,10 @@ inline std::string plate_printer_agent_id(const PlatePrinterProfile* profile, Pr
     const auto* agent = config->option<ConfigOptionString>("printer_agent");
     const auto* third_party_host = config->option<ConfigOptionBool>("bbl_use_printhost");
     const bool is_bambu = bundle.get_vendor_type(*config) == VendorType::Marlin_BBL;
+    const auto& routing = profile && profile->assigned() ? profile->config : *config;
+    if (!is_bambu && routing.has("printer_connection_mode") &&
+        routing.opt_enum<PrinterConnectionMode>("printer_connection_mode") == PrinterConnectionMode::PrintHost)
+        return ORCA_PRINTER_AGENT_ID;
     const bool use_third_party_host = profile && profile->assigned() && is_bambu && third_party_host && third_party_host->value;
     if (agent && !agent->value.empty() && !(use_third_party_host && agent->value == BBL_PRINTER_AGENT_ID))
         return agent->value;

@@ -215,6 +215,13 @@ static t_config_enum_values s_keys_map_PrintHostType {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(PrintHostType)
 
+static t_config_enum_values s_keys_map_PrinterConnectionMode {
+    {"inherit", int(PrinterConnectionMode::Inherit)},
+    {"print_host", int(PrinterConnectionMode::PrintHost)},
+    {"printer_agent", int(PrinterConnectionMode::PrinterAgent)}
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(PrinterConnectionMode)
+
 static t_config_enum_values s_keys_map_AuthorizationType {
     { "key",            atKeyPassword },
     { "user",           atUserPassword }
@@ -1195,6 +1202,16 @@ void PrintConfigDef::init_common_params()
     def->mode = comAdvanced;
     def->cli = ConfigOptionDef::nocli;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("printer_connection_mode", coEnum);
+    def->label = L("Printer connection mode");
+    def->tooltip = L("Choose how OrcaSlicer connects to this non-Bambu printer.");
+    def->enum_keys_map = &ConfigOptionEnum<PrinterConnectionMode>::get_enum_values();
+    def->enum_values = {"inherit", "print_host", "printer_agent"};
+    def->enum_labels = {L("Use application preference"), L("Print host"), L("Printer agent")};
+    def->mode = comAdvanced;
+    def->cli = ConfigOptionDef::nocli;
+    def->set_default_value(new ConfigOptionEnum<PrinterConnectionMode>(PrinterConnectionMode::Inherit));
 
     def = this->add("printer_agent", coString);
     def->label = L("Printer Agent");

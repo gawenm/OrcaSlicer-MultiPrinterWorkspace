@@ -5676,6 +5676,8 @@ void TabPrinter::build_fff()
         optgroup->append_single_option_line("pellet_modded_printer", "printer_basic_information_advanced#pellet-modded-printer");
         optgroup->append_single_option_line("bbl_use_printhost", "printer_basic_information_advanced#use-3rd-party-print-host");
 
+        optgroup->append_single_option_line("printer_connection_mode");
+
         // "Printer Agent" dropdown - printer_agent is a coString; gui_type routes it to
         // PrinterAgentChoice instead of a TextCtrl. Rows and values come from the live agent
         // registry, and the value is stored as the agent-id string.
