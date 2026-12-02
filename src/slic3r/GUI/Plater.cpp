@@ -21022,7 +21022,7 @@ bool Plater::export_gcode_3mf(bool export_all, const boost::filesystem::path& gi
 {
     if (p->partplate_list.has_printer_profiles()) {
         show_error(this, _L("This project uses plate printer profiles. Export the selected plate as a G-code file."));
-        return;
+        return false;
     }
     if (p->model.objects.empty())
         return false;
@@ -24755,6 +24755,7 @@ static PlatePrinterProfile change_plate_machine(const PresetBundle& bundle, cons
 }
 
 void Plater::open_platesettings_dialog(wxCommandEvent& evt) {
+    const int plate_index = evt.GetInt();
     PlateSettingsDialog dlg(this, _L("Plate Settings"), evt.GetString() == "only_layer_sequence");
     PartPlate* curr_plate = p->partplate_list.get_plate(plate_index);
     if (!curr_plate)
