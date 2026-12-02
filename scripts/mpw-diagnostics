@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Capture GUI console output locally. Read the most recent run with --mpw-report."""
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from datetime import datetime, timezone
+
+root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "orca-mpw" / "diagnostics"
+args = sys.argv[1:]
+if args == ["--mpw-report"]:
+    sessions = sorted(root.glob("session-*.log"))
+    if not sessions:
+        sys.exit("No MPW diagnostic sessions recorded.")
+    print(sessions[-1])
+    sys.exit(0)
+
+# The first two arguments are supplied by the installer.
+revision, *command = args
+if any(arg.startswith("-") for arg in command[2:]) or sys.stdout.isatty() or sys.stderr.isatty():
+    os.execvp(command[0], command)
+try:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    log = tempfile.NamedTemporaryFile(dir=root, prefix=f"session-{stamp}-", suffix=".log", delete=False)
+except OSError:
+    os.execvp(command[0], command)
+
+with log:
+    header = f"Started {stamp}  build={revision}  kernel={platform.release()}  arch={platform.machine()}  session={os.getenv('XDG_SESSION_TYPE', 'unknown')}\n"
+    log.write(header.encode())
+    log.flush()
+    for old in sorted(root.glob("session-*.log"))[:-10]:
+        old.unlink(missing_ok=True)
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    while chunk := child.stdout.read1(65536):
+        if log.tell() + len(chunk) > 2 * 1024 * 1024:
+            log.seek(0)
+            log.truncate()
+            log.write(header.encode() + b"[Earlier console output rotated]\n")
+        log.write(chunk)
+        log.flush()
+    status = child.wait()
+    log.write(f"Process exit status {status}\n".encode())
+sys.exit(status if status >= 0 else 128 - status)
