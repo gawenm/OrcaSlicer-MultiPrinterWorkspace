@@ -25,6 +25,12 @@ printf '%s\n' "$revision" > "$stage/BUILD.txt"
 cat > "$stage/launch" <<'LAUNCH'
 #!/bin/sh
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$#" = 1 ] && [ "$1" = --mpw-open-report ]; then
+    if report=$("$base/mpw-diagnostics" --mpw-report 2>/dev/null); then
+        exec xdg-open "$report"
+    fi
+    exec kdialog --msgbox "Open Orca MPW once from KDE to create the first diagnostic report."
+fi
 if [ "$#" = 1 ] && [ "$1" = --mpw-report ]; then
     exec "$base/mpw-diagnostics" --mpw-report
 fi
@@ -36,6 +42,24 @@ release="$base/04-upstream-$revision"
 cp "$entry" "$desktop"
 desktop-file-edit --set-name="Orca MPW #04 — Upstream + Diagnostics" \
     --set-key=Exec --set-value="\"$release/launch\" %u" "$desktop"
+# Reinstalling refreshes this action's path when the revision changes.
+python3 - "$desktop" "$release" <<'PYTHON'
+import configparser, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+entry = configparser.RawConfigParser(interpolation=None)
+entry.optionxform = str
+entry.read(path, encoding="utf-8")
+main = entry["Desktop Entry"]
+actions = [key for key in main.get("Actions", "").split(";") if key and key != "MPWReport"]
+main["Actions"] = ";".join(actions + ["MPWReport", ""])
+entry["Desktop Action MPWReport"] = {
+    "Name": "Open latest diagnostic report",
+    "Exec": f'"{sys.argv[2]}/launch" --mpw-open-report',
+}
+with path.open("w", encoding="utf-8") as out:
+    entry.write(out, space_around_delimiters=False)
+PYTHON
 desktop-file-validate "$desktop"
 if [[ ! -d "$release" ]]; then mv -T -- "$stage" "$release"; fi
 "$release/launch" --help >/dev/null
