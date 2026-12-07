@@ -141,6 +141,14 @@ static wxFlexGridSizer* two_col_form()
 
 // Orca's dropdown, sized like Prepare's sidebar combos. Read-only: every Design
 // picker is a fixed list, never free text.
+// Designations supported by CadDocument::add_hole_standard. Dimensions remain in the CAD backend.
+static const char* const kDesignHoleStandards[] = {
+    "", "M3", "M4", "M5", "M6", "M8", "M10", "#6-32 UNC", "#8-32 UNC",
+    "#10-24 UNC", "1/4-20 UNC", "5/16-18 UNC", "3/8-16 UNC"
+};
+static constexpr int kDesignHoleStandardCount =
+    int(sizeof(kDesignHoleStandards) / sizeof(kDesignHoleStandards[0]));
+
 static ComboBox* make_combo(wxWindow* parent)
 {
     // Explicit width: ComboBox's natural best size is its widest item, which inflated the
@@ -1977,9 +1985,60 @@ DesignPanel::DesignPanel(wxWindow* parent)
     hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Hole plane")), 0, wxALIGN_CENTER_VERTICAL);
     hform->Add(m_hole_plane, 0, wxEXPAND);
 
+    m_hole_style = make_combo(m_cards);
+    m_hole_style->Append(_L("Simple"));
+    m_hole_style->Append(_L("Counterbore"));
+    m_hole_style->Append(_L("Countersink"));
+    m_hole_style->SetSelection(0);
+    hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Hole type")), 0, wxALIGN_CENTER_VERTICAL);
+    hform->Add(m_hole_style, 0, wxEXPAND);
+
+    m_hole_standard = make_combo(m_cards);
+    m_hole_standard->Append(_L("Custom"));
+    for (int i = 1; i < kDesignHoleStandardCount; ++i)
+        m_hole_standard->Append(wxString::FromUTF8(kDesignHoleStandards[i]));
+    m_hole_standard->SetSelection(0);
+    hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Fastener preset")), 0, wxALIGN_CENTER_VERTICAL);
+    hform->Add(m_hole_standard, 0, wxEXPAND);
+
     m_hole_diameter = make_spin(m_cards, 6.0);
     hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Diameter")), 0, wxALIGN_CENTER_VERTICAL);
     hform->Add(spin_frame(m_hole_diameter), 0, wxEXPAND);
+
+    m_hole_cbore_diameter = make_spin(m_cards, 10.0, 0.0, 1000.0);
+    hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Counterbore diameter")), 0, wxALIGN_CENTER_VERTICAL);
+    hform->Add(spin_frame(m_hole_cbore_diameter), 0, wxEXPAND);
+    m_hole_cbore_depth = make_spin(m_cards, 4.0, 0.0, 1000.0);
+    hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Counterbore depth")), 0, wxALIGN_CENTER_VERTICAL);
+    hform->Add(spin_frame(m_hole_cbore_depth), 0, wxEXPAND);
+    m_hole_csink_diameter = make_spin(m_cards, 12.0, 0.0, 1000.0);
+    hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Countersink diameter")), 0, wxALIGN_CENTER_VERTICAL);
+    hform->Add(spin_frame(m_hole_csink_diameter), 0, wxEXPAND);
+    m_hole_csink_angle = make_spin(m_cards, 90.0, 1.0, 179.0);
+    hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Countersink angle")), 0, wxALIGN_CENTER_VERTICAL);
+    hform->Add(spin_frame(m_hole_csink_angle), 0, wxEXPAND);
+
+    m_hole_style->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent& e) {
+        update_hole_style_fields();
+        e.Skip(); // parent updates the preview
+    });
+    m_hole_standard->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent& e) {
+        const int i = m_hole_standard->GetSelection();
+        if (i > 0 && i < kDesignHoleStandardCount) {
+            // Use the kernel's own dimensional table rather than duplicating it in the GUI.
+            CadDocument preset;
+            const int idx = preset.add_hole_standard(kDesignHoleStandards[i],
+                m_hole_style->GetSelection(), true, 10.0, 0.0, 0.0, hole_plane(), "Preset");
+            const CadFeature& f = preset.features[idx];
+            m_hole_diameter->SetValue(f.hole_diameter);
+            m_hole_cbore_diameter->SetValue(f.hole_cbore_diameter);
+            m_hole_cbore_depth->SetValue(f.hole_cbore_depth);
+            m_hole_csink_diameter->SetValue(f.hole_csink_diameter);
+            m_hole_csink_angle->SetValue(f.hole_csink_angle);
+        }
+        e.Skip(); // parent updates the preview
+    });
+    update_hole_style_fields();
 
     m_hole_depth = make_spin(m_cards, 10.0);
     hform->Add(new wxStaticText(m_cards, wxID_ANY, _L("Depth (blind)")), 0, wxALIGN_CENTER_VERTICAL);
@@ -5425,22 +5484,48 @@ SketchPlane DesignPanel::hole_plane() const
     return p;
 }
 
+void DesignPanel::update_hole_style_fields()
+{
+    const int style = m_hole_style->GetSelection();
+    m_hole_cbore_diameter->Enable(style == 1);
+    m_hole_cbore_depth->Enable(style == 1);
+    m_hole_csink_diameter->Enable(style == 2);
+    m_hole_csink_angle->Enable(style == 2);
+}
+
+// The kernel accepts ineffective head cuts as simple holes; the GUI must reject those
+// explicitly instead of presenting a successful but misleading preview.
+static bool design_hole_dimensions_valid(const CadFeature& f)
+{
+    if (f.hole_style == 0) return true;
+    if (f.hole_style == 1)
+        return f.hole_cbore_diameter > f.hole_diameter && f.hole_cbore_depth > 0.0 &&
+               (f.hole_through || f.hole_cbore_depth <= f.hole_depth);
+    if (f.hole_style == 2)
+        return f.hole_csink_diameter > f.hole_diameter &&
+               f.hole_csink_angle > 0.0 && f.hole_csink_angle < 180.0 &&
+               (f.hole_through ||
+                (f.hole_csink_diameter - f.hole_diameter) * 0.5 /
+                std::tan(f.hole_csink_angle * 0.5 * M_PI / 180.0) <= f.hole_depth);
+    return false;
+}
+
 void DesignPanel::on_add_hole()
 {
     if (m_doc.body.IsNull()) {
         set_status(_L("Add a solid (sketch + extrude) first"));
         return;
     }
-    SketchPlane plane   = hole_plane();
-    double      dia     = m_hole_diameter->GetValue();
-    double      depth   = m_hole_depth->GetValue();
-    bool        through = m_hole_through->GetValue();
-    double      px      = m_hole_x->GetValue();
-    double      py      = m_hole_y->GetValue();
-
+    const CadFeature f = build_candidate(Tool::Hole);
+    if (!design_hole_dimensions_valid(f)) {
+        set_status(StatusKind::Error, _L("Invalid hole head dimensions"));
+        return;
+    }
     m_feature_counter++;
-    const int hidx = m_doc.add_hole(dia, depth, through, px, py, plane,
-                                    feature_name(_L_CONTEXT("Hole", "Design")));
+    const int hidx = m_doc.add_hole_styled(f.hole_diameter, f.hole_depth, f.hole_through,
+        f.hole_x, f.hole_y, f.plane, f.hole_style, f.hole_cbore_diameter,
+        f.hole_cbore_depth, f.hole_csink_diameter, f.hole_csink_angle, f.hole_standard,
+        feature_name(_L_CONTEXT("Hole", "Design")));
     // On-face holes drill the body the face belongs to (even after the pick was cleared).
     if (m_hole_on_face && hidx >= 0 && hidx < int(m_doc.features.size()))
         m_doc.features[hidx].target_body = m_hole_face_body;
@@ -9751,6 +9836,16 @@ void DesignPanel::load_feature_into_dialog(const CadFeature& f)
         break;
     case CadFeatureType::Hole:
         m_hole_plane->SetSelection(index_from_plane(f.plane));
+        m_hole_style->SetSelection(f.hole_style >= 0 && f.hole_style <= 2 ? f.hole_style : 0);
+        m_hole_standard->SetSelection(0);
+        for (int i = 1; i < kDesignHoleStandardCount; ++i)
+            if (f.hole_standard == kDesignHoleStandards[i])
+                m_hole_standard->SetSelection(i);
+        m_hole_cbore_diameter->SetValue(f.hole_cbore_diameter);
+        m_hole_cbore_depth->SetValue(f.hole_cbore_depth);
+        m_hole_csink_diameter->SetValue(f.hole_csink_diameter);
+        m_hole_csink_angle->SetValue(f.hole_csink_angle);
+        update_hole_style_fields();
         m_hole_diameter->SetValue(f.hole_diameter);
         m_hole_depth->SetValue(f.hole_depth);
         m_hole_through->SetValue(f.hole_through);
@@ -10444,6 +10539,16 @@ CadFeature DesignPanel::build_candidate(Tool t) const
         f.hole_through  = m_hole_through->GetValue();
         f.hole_x        = m_hole_x->GetValue();
         f.hole_y        = m_hole_y->GetValue();
+        f.hole_style          = m_hole_style->GetSelection();
+        f.hole_cbore_diameter = m_hole_cbore_diameter->GetValue();
+        f.hole_cbore_depth    = m_hole_cbore_depth->GetValue();
+        f.hole_csink_diameter = m_hole_csink_diameter->GetValue();
+        f.hole_csink_angle    = m_hole_csink_angle->GetValue();
+        {
+            const int i = m_hole_standard->GetSelection();
+            f.hole_standard = (i > 0 && i < kDesignHoleStandardCount)
+                ? kDesignHoleStandards[i] : "";
+        }
         if (m_hole_on_face) f.target_body = m_hole_face_body;   // preview the right body
         break;
     case Tool::Thread:
@@ -11561,6 +11666,15 @@ void DesignPanel::refresh_preview()
     sync_body_xform();
 
     CadFeature   cand = build_candidate(m_active);
+    if (m_active == Tool::Hole && !design_hole_dimensions_valid(cand)) {
+        m_viewport->clear_preview();
+        m_viewport->set_body_hidden(false);
+        set_status(StatusKind::Error, _L("Hole head must be wider than the shaft and fit the selected depth"));
+        m_candidate_ok = false;
+        update_confirm_button();
+        update_hole_gizmo();
+        return;
+    }
     TriangleMesh mesh;
     std::string  err;
     bool         ok = false;
@@ -12051,6 +12165,10 @@ void DesignPanel::close_tool()
 
 void DesignPanel::confirm_tool()
 {
+    if (m_active == Tool::Hole && !design_hole_dimensions_valid(build_candidate(m_active))) {
+        set_status(StatusKind::Error, _L("Invalid hole head dimensions"));
+        return;
+    }
     // One undo boundary per committed feature (Extrude/Dressup/Hole/Thread/Shell, the
     // legacy Sketch card via on_add_sketch, and edit-mode replace all funnel here).
     m_doc.checkpoint();
