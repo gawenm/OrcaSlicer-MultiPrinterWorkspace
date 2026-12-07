@@ -333,6 +333,7 @@ public:
 private:
     // The plane the Hole tool drills on: a picked face (inward, centred) or the dropdown.
     SketchPlane hole_plane() const;
+    void update_hole_style_fields();
     // The plane the Thread tool builds on: a picked cylindrical face (axis) or the dropdown.
     SketchPlane thread_plane() const;
     // Name the geometry the card has LATCHED, so it never has to be inferred from the viewport.
@@ -864,6 +865,12 @@ private:
     wxStaticText*     m_dressup_edge_label{nullptr}; // shows the picked edge, or the group fallback
 
     ComboBox*         m_hole_plane{nullptr};
+    ComboBox*         m_hole_style{nullptr};
+    ComboBox*         m_hole_standard{nullptr};
+    wxSpinCtrlDouble* m_hole_cbore_diameter{nullptr};
+    wxSpinCtrlDouble* m_hole_cbore_depth{nullptr};
+    wxSpinCtrlDouble* m_hole_csink_diameter{nullptr};
+    wxSpinCtrlDouble* m_hole_csink_angle{nullptr};
     wxSpinCtrlDouble* m_hole_diameter{nullptr};
     wxSpinCtrlDouble* m_hole_depth{nullptr};
     CheckBox*         m_hole_through{nullptr};
