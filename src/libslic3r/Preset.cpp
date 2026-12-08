@@ -3459,7 +3459,7 @@ std::map<std::string, std::vector<Preset const *>> PresetCollection::get_filamen
 }
 
 //BBS: add project embedded preset logic
-void PresetCollection::save_current_preset(const std::string &new_name, bool detach, bool save_to_project, Preset* _curr_preset, bool select_saved)
+bool PresetCollection::save_current_preset(const std::string &new_name, bool detach, bool save_to_project, Preset* _curr_preset, bool select_saved)
 {
     Preset curr_preset = _curr_preset ? *_curr_preset : m_edited_preset;
     const std::string previous_selection = select_saved ? std::string() : this->get_selected_preset_name();
@@ -3476,10 +3476,19 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
     // replacement is made from those settings like a new preset, with its own parent and file, and takes over the
     // replaced preset's cloud profile, so the sync updates that profile instead of other devices losing the preset.
     std::optional<Preset> replaced;
+    // Plate saves may overwrite their own user preset or create a new one. Do not
+    // remove a different profile's files while the global selection is independent.
+    if (!select_saved && preset_existed && curr_preset.name != new_name) {
+        unlock();
+        return false;
+    }
+    std::optional<Preset> previous_target;
+    if (!select_saved && preset_existed)
+        previous_target = *it;
     if (preset_existed && curr_preset.name != new_name) {
         if (!it->can_overwrite()) {
             unlock();
-            return;
+            return false;
         }
         replaced = *it;
         set_printer_hold_alias(it->alias, *it, true);
@@ -3494,7 +3503,7 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
             // Cannot overwrite the default preset.
             //BBS: add lock logic for sync preset in background
             unlock();
-            return;
+            return false;
         }
         // Overwriting an existing preset.
         preset.config = std::move(curr_preset.config);
@@ -3521,7 +3530,7 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
         final_inherits = preset.inherits();
         unlock();
         // TODO: apply change from custom root to devided presets.
-        if (preset.inherits().empty()) {
+        if (select_saved && preset.inherits().empty()) {
             for (auto &preset2 : m_presets)
                 if (preset2.inherits() == preset.name)
                     preset2.reload(preset);
@@ -3594,7 +3603,7 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
     }
     Preset* saved = select_saved ? &this->get_selected_preset() : this->find_preset(new_name, false, true);
     if (!saved || saved->name != new_name)
-        return;
+        return false;
 
     // Store the saved preset to disk, not the unrelated globally edited preset.
     Preset* parent_preset = nullptr;
@@ -3608,10 +3617,29 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
             }
         }
     }
-    if (parent_preset)
-        saved->save(&(parent_preset->config));
-    else
-        saved->save(nullptr);
+    const bool written = saved->save(parent_preset ? &parent_preset->config : nullptr);
+    if (!written && !select_saved) {
+        // The JSON writer is atomic: a failed write must not relabel the plate
+        // or leave a new/overwritten preset in the in-memory catalog.
+        lock();
+        const auto failed = this->find_preset_internal(new_name);
+        if (failed != m_presets.end() && failed->name == new_name) {
+            if (previous_target)
+                *failed = *previous_target;
+            else
+                m_presets.erase(failed);
+        }
+        if (!previous_selection.empty()) {
+            const auto selected = this->find_preset_internal(previous_selection);
+            m_idx_selected = selected - m_presets.begin();
+        }
+        unlock();
+        return false;
+    }
+    if (!select_saved && preset_existed && saved->inherits().empty())
+        for (auto &child : m_presets)
+            if (child.inherits() == saved->name)
+                child.reload(*saved);
 
     if (!select_saved && previous_selection == new_name && !preserve_edits)
         this->select_preset_by_name(new_name, true);
@@ -3625,6 +3653,7 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
         ctx.code = LifecycleEvtCode::Ok;
         fire_lifecycle_event(LifecycleEvent::PresetSaved, ctx);
     }
+    return written;
 }
 
 // A detached standalone preset for the Full Publish receiver: create a user preset holding
