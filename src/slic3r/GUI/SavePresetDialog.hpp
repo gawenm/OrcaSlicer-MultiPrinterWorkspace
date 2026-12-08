@@ -98,12 +98,13 @@ class SavePresetDialog : public DPIDialog
     wxBoxSizer*         m_radio_sizer       {nullptr};  
     ActionType          m_action            {UndefAction};
     int                 m_mode;
+    const Preset*       m_source_preset {nullptr}; // optional plate-specific source
 
     std::string         m_ph_printer_name;
     std::string         m_old_preset_name;
 
 public:
-    SavePresetDialog(wxWindow* parent, Preset::Type type, int mode = 0, std::string suffix = "");
+    SavePresetDialog(wxWindow* parent, Preset::Type type, int mode = 0, std::string suffix = "", const Preset* source_preset = nullptr);
     SavePresetDialog(wxWindow* parent, std::vector<Preset::Type> types, int mode = 0, std::string suffix = "");
     ~SavePresetDialog();
 
