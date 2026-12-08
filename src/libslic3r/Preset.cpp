@@ -3459,9 +3459,12 @@ std::map<std::string, std::vector<Preset const *>> PresetCollection::get_filamen
 }
 
 //BBS: add project embedded preset logic
-void PresetCollection::save_current_preset(const std::string &new_name, bool detach, bool save_to_project, Preset* _curr_preset)
+void PresetCollection::save_current_preset(const std::string &new_name, bool detach, bool save_to_project, Preset* _curr_preset, bool select_saved)
 {
     Preset curr_preset = _curr_preset ? *_curr_preset : m_edited_preset;
+    const std::string previous_selection = select_saved ? std::string() : this->get_selected_preset_name();
+    const bool preserve_edits = !select_saved && !previous_selection.empty() &&
+        (this->current_is_dirty() || this->saved_is_dirty());
     //BBS: add lock logic for sync preset in background
     std::string final_inherits;
     lock();
@@ -3580,26 +3583,40 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
     // The replacement keeps the cloud profile, so the replaced preset's files go without leaving a delete pending.
     if (replaced)
         replaced->remove_files(true /* cloud_already_deleted */);
-    // 2) Activate the saved preset.
-    this->select_preset_by_name(new_name, true);
-    // 2) Store the active preset to disk.
-    //BBS: only save difference for user preset
+    // MPW may save a plate's process without selecting it in the global collection.
+    // Insertion/replacement can shift the selected index even when the selection is unchanged.
+    if (select_saved) {
+        this->select_preset_by_name(new_name, true);
+    } else if (!previous_selection.empty()) {
+        const auto selected = this->find_preset_internal(previous_selection);
+        assert(selected != m_presets.end() && selected->name == previous_selection);
+        m_idx_selected = selected - m_presets.begin();
+    }
+    Preset* saved = select_saved ? &this->get_selected_preset() : this->find_preset(new_name, false, true);
+    if (!saved || saved->name != new_name)
+        return;
+
+    // Store the saved preset to disk, not the unrelated globally edited preset.
     Preset* parent_preset = nullptr;
     if (!final_inherits.empty()) {
         parent_preset = this->find_preset2(final_inherits, true);
         if (parent_preset) {
-            // Orca: take the saved diff against the resolved parent (renamed / library-matched).
-            Preset::normalize_inherits(this->get_selected_preset().config, parent_preset);
-            if (this->get_selected_preset().base_id.empty()) {
-                this->get_selected_preset().base_id = parent_preset->setting_id;
+            Preset::normalize_inherits(saved->config, parent_preset);
+            if (saved->base_id.empty()) {
+                saved->base_id = parent_preset->setting_id;
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " base_id: " << parent_preset->setting_id;
             }
         }
     }
     if (parent_preset)
-        this->get_selected_preset().save(&(parent_preset->config));
+        saved->save(&(parent_preset->config));
     else
-        this->get_selected_preset().save(nullptr);
+        saved->save(nullptr);
+
+    if (!select_saved && previous_selection == new_name && !preserve_edits)
+        this->select_preset_by_name(new_name, true);
+    else if (!select_saved && !previous_selection.empty())
+        this->update_dirty();
 
     {
         LifecycleEventContext ctx;
