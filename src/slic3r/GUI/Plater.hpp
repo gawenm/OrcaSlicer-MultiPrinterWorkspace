@@ -648,6 +648,7 @@ public:
     void set_plate_preset(Preset::Type type, const std::string& name, size_t slot = 0);
     void update_plates_using_printer_preset(const std::string& previous_name, const std::string& saved_name);
     void set_plate_process_option(const std::string& key, const ConfigOption& value);
+    bool save_plate_process_preset(int mode);
     void change_plate_filament_count(int change);
     void open_filament_map_setting_dialog(wxCommandEvent &evt);
     void on_change_color_mode(SimpleEvent& evt);
