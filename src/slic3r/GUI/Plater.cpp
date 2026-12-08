@@ -80,6 +80,7 @@
 #include "slic3r/GUI/ReleaseNote.hpp"
 #include "slic3r/GUI/Jobs/Worker.hpp"
 #include "slic3r/GUI/UnsavedChangesDialog.hpp"
+#include "slic3r/GUI/SavePresetDialog.hpp"
 #include "slic3r/GUI/Printer/PrinterFileSystem.h"
 #include "slic3r/GUI/GUI_Geometry.hpp"
 #include "slic3r/GUI/Widgets/DialogButtons.hpp"
@@ -24497,6 +24498,106 @@ void Plater::set_plate_process_option(const std::string& key, const ConfigOption
     plate->set_printer_profile(std::move(profile), false);
     set_plater_dirty(true);
     update();
+}
+
+bool Plater::save_plate_process_preset(int mode)
+{
+    auto* plate = selected_print_plate(this);
+    if (!plate || !plate->printer_profile().assigned() || is_loading_project())
+        return false;
+    if (p->background_process.is_export_scheduled() || !get_ui_job_worker().is_idle()) {
+        show_error(this, _L("Finish the current operation before saving the process preset."));
+        return false;
+    }
+
+    auto& bundle = *wxGetApp().preset_bundle;
+    auto& presets = bundle.prints;
+    const auto plate_id = plate->id();
+    auto profile = plate->printer_profile();
+    const auto previous_name = profile.config.opt_string("print_settings_id");
+    const auto* base = presets.find_preset(previous_name, false, true);
+    if (!base || base->name != previous_name) {
+        show_error(this, _L("The selected plate's original process preset is not installed. Restore it before saving a process preset."));
+        return false;
+    }
+
+    // Start with the real library preset, not the global edited copy or the full
+    // machine/filament config. Preserve inheritance, compatibility and local scripts.
+    // PartPlate::config() contains plate-local overrides and must not enter a reusable preset.
+    Preset source = *base;
+    for (const auto& key : Preset::print_options()) {
+        if (key == "inherits" || key == "compatible_printers" ||
+            key == "compatible_printers_condition" || key == "post_process" || key == "plugins")
+            continue;
+        if (const auto* value = profile.config.option(key))
+            source.config.set_key_value(key, value->clone());
+    }
+    source.config.update_plugin_manifest();
+    if (!confirm_save_with_unresolved_plugins(this, source.config, SaveSubject::Preset))
+        return false;
+
+    // The native dialog retains its user/project choice, validation and system-preset protection.
+    SavePresetDialog dlg(this, Preset::TYPE_PRINT, mode, "", &source);
+    if (dlg.ShowModal() != wxID_OK)
+        return false;
+    const auto name = dlg.get_name();
+    const bool detach = dlg.get_detach_value(Preset::TYPE_PRINT);
+    const bool save_to_project = dlg.get_save_to_project_selection(Preset::TYPE_PRINT);
+
+    auto* existing = presets.find_preset(name, false, true);
+    if (name.empty() || (existing && (existing->name != name || !existing->can_overwrite())))
+        return false;
+    if (existing && name != previous_name &&
+        MessageDialog(this, _L("Overwrite a different process preset with the selected plate's settings?"),
+                      _L("Save preset"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING).ShowModal() != wxID_YES)
+        return false;
+
+    // Dialogs can run queued UI events. Revalidate the captured context before writing.
+    plate = selected_print_plate(this);
+    if (!plate || plate->id() != plate_id || !plate->printer_profile().assigned() ||
+        plate->printer_profile().config != profile.config || is_loading_project() ||
+        p->background_process.is_export_scheduled() || !get_ui_job_worker().is_idle()) {
+        show_error(this, _L("The selected plate changed while saving. Select the plate and try again."));
+        return false;
+    }
+    if (name == presets.get_selected_preset_name() &&
+        (presets.current_is_dirty() || presets.saved_is_dirty())) {
+        show_error(this, _L("The global process preset has unsaved changes. Save the plate process under a different name or resolve the global changes first."));
+        return false;
+    }
+    existing = presets.find_preset(name, false, true);
+    if (existing && (existing->name != name || !existing->can_overwrite()))
+        return false;
+    const bool existed = existing != nullptr;
+    profile.config.opt_string("print_settings_id", true) = name;
+    if (!profile.valid())
+        return false;
+
+    try {
+        presets.save_current_preset(name, detach, save_to_project, &source, false);
+        auto* saved = presets.find_preset(name, false, true);
+        if (!saved || saved->name != name)
+            return false;
+        saved->sync_info = existed ? "update" : "create";
+        if (!existed && wxGetApp().is_user_login())
+            saved->user_id = wxGetApp().getAgent()->get_user_id();
+        saved->save_info();
+        bundle.update_compatible(PresetSelectCompatibleType::Never);
+    } catch (const std::exception& error) {
+        show_error(this, from_u8(error.what()));
+        return false;
+    }
+
+    // Rebind only the selected plate's snapshot. Do not reselect the global preset,
+    // replace the other plates' process snapshots or erase their local overrides.
+    p->background_process.stop();
+    p->m_slice_all = false;
+    take_snapshot(_u8L("Save plate process preset"));
+    plate->set_printer_profile(std::move(profile), false);
+    set_plater_dirty(true);
+    update();
+    p->sidebar->refresh_plate_presets(true);
+    return true;
 }
 
 void Plater::update_plates_using_printer_preset(const std::string& previous_name, const std::string& saved_name)
