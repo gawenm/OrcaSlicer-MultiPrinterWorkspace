@@ -1594,6 +1594,56 @@ TEST_CASE("Saving another preset over a synced user preset keeps its cloud profi
     CHECK_FALSE(boost::filesystem::exists(base_dir / "Mine.info"));
 }
 
+TEST_CASE("MPW saves an explicit plate process without changing the global preset", "[Preset][MPW]")
+{
+    ScopedTemporaryDir temp_dir;
+    PresetCollection prints(Preset::TYPE_PRINT, Preset::print_options(),
+                            static_cast<const PrintRegionConfig &>(FullPrintConfig::defaults()));
+    PresetsConfigSubstitutions substitutions;
+    prints.load_presets(temp_dir.path().string(), PRESET_PRINT_NAME, substitutions, ForwardCompatibilitySubstitutionRule::Disable);
+    fs::create_directories(temp_dir.path() / PRESET_PRINT_NAME / "base");
+
+    add_inmemory_preset(prints, "BBB Plate Base").is_system = true;
+    add_inmemory_preset(prints, "ZZZ Global");
+    prints.select_preset_by_name("ZZZ Global", true);
+    REQUIRE(prints.get_selected_preset_name() == "ZZZ Global");
+    const auto global_saved = prints.get_selected_preset().config;
+    prints.get_edited_preset().config.option<ConfigOptionFloat>("layer_height", true)->value = 0.19;
+    prints.update_dirty();
+    REQUIRE(prints.current_is_dirty());
+    const auto global_edited = prints.get_edited_preset().config;
+    const bool global_saved_dirty = prints.saved_is_dirty();
+
+    const auto* base = prints.find_preset("BBB Plate Base", false, true);
+    REQUIRE(base != nullptr);
+    Preset plate_source = *base;
+    plate_source.config.option<ConfigOptionFloat>("layer_height", true)->value = 0.28;
+    // The new name sorts before the existing selection, exercising index rebasing.
+    prints.save_current_preset("AAA Plate Copy", true, false, &plate_source, false);
+
+    const auto* saved = prints.find_preset("AAA Plate Copy", false, true);
+    REQUIRE(saved != nullptr);
+    CHECK(saved->config.option<ConfigOptionFloat>("layer_height")->value == 0.28);
+    CHECK(saved->config.opt_string("print_settings_id") == "AAA Plate Copy");
+    CHECK(fs::exists(fs::path(saved->file)));
+    CHECK(prints.get_selected_preset_name() == "ZZZ Global");
+    CHECK(prints.get_selected_preset().config == global_saved);
+    CHECK(prints.get_edited_preset().config == global_edited);
+    CHECK(prints.current_is_dirty());
+    CHECK(prints.saved_is_dirty() == global_saved_dirty);
+
+    // Overwrite that inactive user preset without discarding global unsaved edits.
+    Preset overwrite = *saved;
+    overwrite.config.option<ConfigOptionFloat>("layer_height", true)->value = 0.24;
+    prints.save_current_preset("AAA Plate Copy", false, false, &overwrite, false);
+    saved = prints.find_preset("AAA Plate Copy", false, true);
+    REQUIRE(saved != nullptr);
+    CHECK(saved->config.option<ConfigOptionFloat>("layer_height")->value == 0.24);
+    CHECK(prints.get_selected_preset_name() == "ZZZ Global");
+    CHECK(prints.get_edited_preset().config == global_edited);
+    CHECK(prints.current_is_dirty());
+}
+
 TEST_CASE("A cloud update that gives a root user preset a parent leaves no copy of it in base", "[Preset]")
 {
     auto make_collection = [] {
