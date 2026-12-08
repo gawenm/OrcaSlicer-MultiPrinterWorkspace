@@ -24547,10 +24547,10 @@ bool Plater::save_plate_process_preset(int mode)
     auto* existing = presets.find_preset(name, false, true);
     if (name.empty() || (existing && (existing->name != name || !existing->can_overwrite())))
         return false;
-    if (existing && name != previous_name &&
-        MessageDialog(this, _L("Overwrite a different process preset with the selected plate's settings?"),
-                      _L("Save preset"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING).ShowModal() != wxID_YES)
+    if (existing && name != previous_name) {
+        show_error(this, _L("Choose a new preset name or save over the selected plate's own user preset."));
         return false;
+    }
 
     // Dialogs can run queued UI events. Revalidate the captured context before writing.
     plate = selected_print_plate(this);
@@ -24566,7 +24566,7 @@ bool Plater::save_plate_process_preset(int mode)
         return false;
     }
     existing = presets.find_preset(name, false, true);
-    if (existing && (existing->name != name || !existing->can_overwrite()))
+    if (existing && (existing->name != name || !existing->can_overwrite() || name != previous_name))
         return false;
     const bool existed = existing != nullptr;
     profile.config.opt_string("print_settings_id", true) = name;
@@ -24574,7 +24574,10 @@ bool Plater::save_plate_process_preset(int mode)
         return false;
 
     try {
-        presets.save_current_preset(name, detach, save_to_project, &source, false);
+        if (!presets.save_current_preset(name, detach, save_to_project, &source, false)) {
+            show_error(this, _L("Could not write the process preset. The selected plate has not been changed."));
+            return false;
+        }
         auto* saved = presets.find_preset(name, false, true);
         if (!saved || saved->name != name)
             return false;
