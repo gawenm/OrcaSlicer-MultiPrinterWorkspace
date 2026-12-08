@@ -60,7 +60,8 @@ SavePresetDialog::Item::Item(Preset::Type type, const std::string &suffix, wxBox
     assert(tab);
     m_presets = tab->get_presets();
 
-    const Preset &sel_preset  = m_presets->get_selected_preset();
+    const Preset &sel_preset = parent->m_source_preset && parent->m_source_preset->type == type ?
+        *parent->m_source_preset : m_presets->get_selected_preset();
     std::string   preset_name = sel_preset.is_default ? _u8L("Untitled") : sel_preset.is_system ? (boost::format(("%1% - %2%")) % sel_preset.name % suffix).str() : sel_preset.is_from_bundle() && !sel_preset.alias.empty() ? sel_preset.alias : sel_preset.name;
 
     // if name contains extension
@@ -170,7 +171,9 @@ SavePresetDialog::Item::Item(Preset::Type type, const std::string &suffix, wxBox
         m_save_to_project = m_radio_group->GetSelection() == 1;
     });
 
-    bool is_project_embedded = m_presets->get_edited_preset().is_project_embedded;
+    bool is_project_embedded = parent->m_source_preset ? sel_preset.is_project_embedded : m_presets->get_edited_preset().is_project_embedded;
+    if (parent->m_source_preset)
+        m_save_to_project = is_project_embedded;
     m_radio_group->SetSelection(is_project_embedded ? 1 : 0);
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", create item: type" << Preset::get_type_string(m_type) << ", preset " << m_preset_name
@@ -330,8 +333,8 @@ void SavePresetDialog::Item::DoSetSize(int x, int y, int width, int height, int 
 //          SavePresetDialog
 //-----------------------------------------------
 
-SavePresetDialog::SavePresetDialog(wxWindow* parent, Preset::Type type, int mode, std::string suffix)
-    : DPIDialog(parent, wxID_ANY, _L("Save preset"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX), m_mode(mode)
+SavePresetDialog::SavePresetDialog(wxWindow* parent, Preset::Type type, int mode, std::string suffix, const Preset* source_preset)
+    : DPIDialog(parent, wxID_ANY, _L("Save preset"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX), m_mode(mode), m_source_preset(source_preset)
 {
     build(std::vector<Preset::Type>{type}, suffix);
     wxGetApp().UpdateDlgDarkUI(this);
