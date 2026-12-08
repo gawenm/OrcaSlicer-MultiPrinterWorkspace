@@ -661,7 +661,14 @@ void Tab::create_preset_tab()
     m_hsizer->Add(m_page_view, 1, wxEXPAND | wxLEFT, 5);*/
 
     //m_btn_compare_preset->Bind(wxEVT_BUTTON, ([this](wxCommandEvent e) { compare_preset(); }));
-    m_btn_save_preset->Bind(wxEVT_BUTTON, ([this](wxCommandEvent& e) { save_preset(); }));
+    m_btn_save_preset->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (auto* print_tab = dynamic_cast<TabPrint*>(this); print_tab && print_tab->has_plate_process_config()) {
+            if (auto* plater = wxGetApp().plater())
+                plater->save_plate_process_preset(m_mode);
+            return;
+        }
+        save_preset();
+    });
     m_btn_delete_preset->Bind(wxEVT_BUTTON, ([this](wxCommandEvent& e) { delete_preset(); }));
     /*m_btn_hide_incompatible_presets->Bind(wxEVT_BUTTON, ([this](wxCommandEvent e) {
         toggle_show_hide_incompatible();
@@ -3614,7 +3621,8 @@ void TabPrint::set_plate_process_config(const DynamicPrintConfig* config, bool i
     if (!config)
         m_plate_process_config.reset();
 
-    m_btn_save_preset->Enable(!config);
+    // Assigned plates save through the dedicated, plate-aware native dialog path.
+    m_btn_save_preset->Enable(true);
     m_btn_delete_preset->Enable(!config);
     if (m_undo_btn)
         m_undo_btn->Enable(!config);
