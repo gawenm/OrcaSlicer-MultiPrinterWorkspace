@@ -1,4 +1,5 @@
 #include "calib_dlg.hpp"
+#include "MPWInputShapingGuard.hpp"
 #include "GUI_App.hpp"
 #include "MsgDialog.hpp"
 #include "I18N.hpp"
@@ -19,6 +20,7 @@
 #include "slic3r/GUI/Widgets/RadioGroup.hpp"
 #include "slic3r/GUI/Widgets/TextInput.hpp"
 #include "libslic3r/calib.hpp"
+#include "libslic3r/MPWVfaSpeed.hpp"
 #include "libslic3r/libslic3r.h"
 #include "slic3r/GUI/Widgets/ComboBox.hpp"
 #include <boost/filesystem/path.hpp>
@@ -52,6 +54,15 @@
 namespace Slic3r { namespace GUI {
 
 std::vector<InputShaperType> input_shaper_types_for_flavor(GCodeFlavor flavor);
+
+// Use the same effective context as the generator while the original
+// multi-printer project remains open.
+static const PresetBundle* selected_calibration_bundle()
+{
+    if (auto* plater = wxGetApp().plater())
+        return plater->calibration_preset_bundle();
+    return wxGetApp().preset_bundle;
+}
 
 namespace {
 
@@ -88,7 +99,7 @@ LabeledCheckBox* add_scale_checkbox(wxWindow* parent, wxSizer* settings_sizer)
 const DynamicPrintConfig& edited_printer_config()
 {
     static const DynamicPrintConfig none;
-    const auto* preset_bundle = wxGetApp().preset_bundle;
+    const auto* preset_bundle = selected_calibration_bundle();
     return preset_bundle != nullptr ? preset_bundle->printers.get_edited_preset().config : none;
 }
 
@@ -110,7 +121,7 @@ std::vector<wxString> make_shaper_type_labels()
 // validated yet — belt printers are restricted to the PA Tower for now.
 bool is_belt_printer_selected()
 {
-    if (auto* preset_bundle = wxGetApp().preset_bundle) {
+    if (auto* preset_bundle = selected_calibration_bundle()) {
         const auto& cfg = preset_bundle->printers.get_edited_preset().config;
         const auto* opt = cfg.option<ConfigOptionBool>("belt_printer");
         return opt != nullptr && opt->value;
@@ -122,11 +133,11 @@ bool is_belt_printer_selected()
 
 int calib_filament_extruder(size_t filament_id)
 {
-    PresetBundle&       bundle  = *wxGetApp().preset_bundle;
-    const Plater&       plater  = *wxGetApp().plater();
+    const PresetBundle& bundle = *selected_calibration_bundle();
     const auto*         nozzles = bundle.printers.get_edited_preset().config.option<ConfigOptionFloats>("nozzle_diameter");
-    return bed_exclusion_extruder_for_filament(filament_id, plater.get_global_filament_map(), plater.get_global_filament_map_mode(),
-                                               bundle.is_bbl_vendor(), false, nozzles != nullptr ? nozzles->size() : 1);
+    return bed_exclusion_extruder_for_filament(filament_id, bundle.project_config.option<ConfigOptionInts>("filament_map")->values,
+                                               bundle.project_config.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode")->value,
+                                               bundle.get_vendor_type(bundle.printers.get_edited_preset().config) == VendorType::Marlin_BBL, false, nozzles != nullptr ? nozzles->size() : 1);
 }
 
 CalibFilamentSelector::CalibFilamentSelector(wxWindow* parent) : m_parent(parent)
@@ -157,7 +168,7 @@ CalibFilamentSelector::CalibFilamentSelector(wxWindow* parent) : m_parent(parent
 
 void CalibFilamentSelector::refresh()
 {
-    const PresetBundle& bundle = *wxGetApp().preset_bundle;
+    const PresetBundle& bundle = *selected_calibration_bundle();
     const size_t count = std::min(bundle.num_physical_filaments(), bundle.filament_presets.size());
     const auto*  nozzles = bundle.printers.get_edited_preset().config.option<ConfigOptionFloats>("nozzle_diameter");
     const bool   multi_extruder = nozzles != nullptr && nozzles->size() > 1;
@@ -170,7 +181,7 @@ void CalibFilamentSelector::refresh()
     }
 
     m_combo->Clear();
-    const std::vector<wxBitmap*> icons = get_extruder_color_icons(true);
+    const std::vector<wxBitmap*> icons = (&bundle == wxGetApp().preset_bundle) ? get_extruder_color_icons(true) : std::vector<wxBitmap*>{};
     for (size_t i = 0; i < count; ++i) {
         const Preset* preset = bundle.filaments.find_preset(bundle.filament_presets[i]);
         wxString      name   = wxString::FromUTF8(preset != nullptr ? preset->label(false) : bundle.filament_presets[i]);
@@ -197,7 +208,7 @@ void CalibFilamentSelector::apply_to(Calib_Params& params) const
 const Preset* CalibFilamentSelector::preset() const
 {
     // find_preset() returns the edited copy of the preset the filament tab has open.
-    const PresetBundle& bundle = *wxGetApp().preset_bundle;
+    const PresetBundle& bundle = *selected_calibration_bundle();
     const size_t        id     = size_t(filament_id());
     return id < bundle.filament_presets.size() ? bundle.filaments.find_preset(bundle.filament_presets[id], true) : nullptr;
 }
@@ -883,6 +894,28 @@ VFA_Test_Dlg::VFA_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)
     bottom_sizer->Add(dlg_btns, 0, wxEXPAND);
     v_sizer->Add(bottom_sizer, 0, wxEXPAND);
 
+    // The MainFrame caches this dialog. Refresh the defaults if its effective
+    // printer or configured speed limit changes, without overriding deliberate
+    // field edits on reopening the same context.
+    const auto context_key = [] {
+        const auto& printer = edited_printer_config();
+        const auto* name = printer.option<ConfigOptionString>("printer_settings_id");
+        return std::make_pair(name ? name->value : std::string{}, vfa_belt_speed_limit(printer));
+    };
+    Bind(wxEVT_SHOW, [this, context_key, context = context_key()](wxShowEvent& event) mutable {
+        if (event.IsShown()) {
+            const auto next = context_key();
+            if (next != context) {
+                context = next;
+                const auto defaults = calib_default_params(CalibMode::Calib_VFA_Tower, edited_printer_config());
+                m_tiStart->GetTextCtrl()->SetValue(wxString::FromDouble(defaults.start));
+                m_tiEnd->GetTextCtrl()->SetValue(wxString::FromDouble(defaults.end));
+                m_tiStep->GetTextCtrl()->SetValue(wxString::FromDouble(defaults.step));
+            }
+        }
+        event.Skip();
+    });
+
     dlg_btns->GetOK()->Bind(wxEVT_BUTTON, &VFA_Test_Dlg::on_start, this);
 
     wxGetApp().UpdateDlgDarkUI(this);
@@ -905,7 +938,16 @@ void VFA_Test_Dlg::on_start(wxCommandEvent& event)
     read_double = read_double && m_tiStep->GetTextCtrl()->GetValue().ToDouble(&m_params.step);
 
     m_params.mode = CalibMode::Calib_VFA_Tower;
-    if (!read_double || check_calib_params(m_params, edited_printer_config()) != CalibParamsError::None) {
+    const auto& calibration_printer = edited_printer_config();
+    const auto validation = check_calib_params(m_params, calibration_printer);
+    if (read_double && vfa_belt_speed_exceeded(m_params, calibration_printer)) {
+        MessageDialog msg_dlg(nullptr, wxString::Format(_L("The selected belt printer's configured XY speed limit is %.1f mm/s. Choose an end speed and step whose final speed band does not exceed this limit."),
+                                                        vfa_belt_speed_limit(calibration_printer)),
+                              _L("VFA test"), wxICON_WARNING | wxOK);
+        msg_dlg.ShowModal();
+        return;
+    }
+    if (!read_double || validation != CalibParamsError::None) {
         MessageDialog msg_dlg(nullptr, _L("Please input valid values:\nstart > 10\nstep >= 0\nend > start + step"), wxEmptyString, wxICON_WARNING | wxOK);
         msg_dlg.ShowModal();
         return;
@@ -917,7 +959,7 @@ void VFA_Test_Dlg::on_start(wxCommandEvent& event)
     m_filament->apply_to(m_params);
     m_params.vfa_layer_height    = 0.0; // 0 = auto (nozzle/2); overridden below when auto-adjusting
     m_params.nozzle_based_resize = m_cbResize->GetValue();
-    if (const auto* preset_bundle = wxGetApp().preset_bundle) {
+    if (const auto* preset_bundle = selected_calibration_bundle()) {
         const auto& printer_config  = preset_bundle->printers.get_edited_preset().config;
         const bool    auto_adjust     = m_cbAutoAdjust->GetValue();
         const Preset* filament        = m_filament->preset();
@@ -1119,7 +1161,7 @@ Input_Shaping_Freq_Test_Dlg::Input_Shaping_Freq_Test_Dlg(wxWindow* parent, wxWin
     SetForegroundColour(wxColour("#363636"));
     SetFont(Label::Body_14);
 
-    const auto* preset_bundle = wxGetApp().preset_bundle;
+    const auto* preset_bundle = selected_calibration_bundle();
     const auto* gcode_flavor_option = (preset_bundle != nullptr)
         ? preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")
         : nullptr;
@@ -1277,11 +1319,16 @@ Input_Shaping_Freq_Test_Dlg::~Input_Shaping_Freq_Test_Dlg() {
 }
 
 void Input_Shaping_Freq_Test_Dlg::on_start(wxCommandEvent& event) {
+    if (const wxString unavailable = mpw_input_shaping_unavailable(edited_printer_config()); !unavailable.empty()) {
+        MessageDialog msg_dlg(this, unavailable, _L("Input shaping calibration"), wxICON_WARNING | wxOK);
+        msg_dlg.ShowModal();
+        return;
+    }
     bool read_double = false;
     read_double = m_tiFreqStartX->GetTextCtrl()->GetValue().ToDouble(&m_params.freqStartX);
     read_double = read_double && m_tiFreqEndX->GetTextCtrl()->GetValue().ToDouble(&m_params.freqEndX);
 
-    const auto* preset_bundle = wxGetApp().preset_bundle;
+    const auto* preset_bundle = selected_calibration_bundle();
     const auto* gcode_flavor_option = (preset_bundle != nullptr)
         ? preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")
         : nullptr;
@@ -1345,7 +1392,7 @@ Input_Shaping_Damp_Test_Dlg::Input_Shaping_Damp_Test_Dlg(wxWindow* parent, wxWin
     SetForegroundColour(wxColour("#363636"));
     SetFont(Label::Body_14);
 
-    const auto* preset_bundle = wxGetApp().preset_bundle;
+    const auto* preset_bundle = selected_calibration_bundle();
     const auto* gcode_flavor_option = (preset_bundle != nullptr)
         ? preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")
         : nullptr;
@@ -1484,9 +1531,14 @@ Input_Shaping_Damp_Test_Dlg::~Input_Shaping_Damp_Test_Dlg() {
 }
 
 void Input_Shaping_Damp_Test_Dlg::on_start(wxCommandEvent& event) {
+    if (const wxString unavailable = mpw_input_shaping_unavailable(edited_printer_config()); !unavailable.empty()) {
+        MessageDialog msg_dlg(this, unavailable, _L("Input shaping calibration"), wxICON_WARNING | wxOK);
+        msg_dlg.ShowModal();
+        return;
+    }
     bool read_double = false;
     read_double = m_tiFreqX->GetTextCtrl()->GetValue().ToDouble(&m_params.freqStartX);
-    const auto* preset_bundle = wxGetApp().preset_bundle;
+    const auto* preset_bundle = selected_calibration_bundle();
     const auto* gcode_flavor_option = (preset_bundle != nullptr)
         ? preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")
         : nullptr;
@@ -1572,7 +1624,7 @@ Cornering_Test_Dlg::Cornering_Test_Dlg(wxWindow* parent, wxWindowID id, Plater* 
     settings_sizer->AddSpacer(FromDIP(5));
 
     // Detect GCode Flavor and set appropriate values and units
-    const auto* preset_bundle = wxGetApp().preset_bundle;
+    const auto* preset_bundle = selected_calibration_bundle();
     const auto* gcode_flavor_option = (preset_bundle != nullptr)
         ? preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")
         : nullptr;

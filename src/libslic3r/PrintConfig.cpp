@@ -1219,7 +1219,7 @@ void PrintConfigDef::init_common_params()
 
     def = this->add("printer_connection_mode", coEnum);
     def->label = L("Printer connection mode");
-    def->tooltip = L("Choose how OrcaSlicer connects to this non-Bambu printer.");
+    def->tooltip = L("Choose how OrcaSlicer connects to this printer.");
     def->enum_keys_map = &ConfigOptionEnum<PrinterConnectionMode>::get_enum_values();
     def->enum_values = {"inherit", "print_host", "printer_agent"};
     def->enum_labels = {L("Use application preference"), L("Print host"), L("Printer agent")};

@@ -1,4 +1,5 @@
 #include "calib.hpp"
+#include "MPWVfaSpeed.hpp"
 #include "GCode/BeltKinematics.hpp"
 #include "BoundingBox.hpp"
 #include "Config.hpp"
@@ -49,6 +50,33 @@ bool has_junction_deviation(const DynamicPrintConfig& printer)
            !junction_dev->values.empty() && junction_dev->values.front() > 0.0;
 }
 
+double vfa_belt_speed_limit(const DynamicPrintConfig& printer)
+{
+    const auto* belt = printer.option<ConfigOptionBool>("belt_printer");
+    if (belt == nullptr || !belt->value)
+        return 0.;
+    // The standard speed column is the same one the other calibration
+    // generators use for their wall speed; the second (silent) column is
+    // not another available machine profile.
+    double limit = 0.;
+    for (const char* key : {"machine_max_speed_x", "machine_max_speed_y"}) {
+        const auto* opt = printer.option<ConfigOptionFloats>(key);
+        if (opt && !opt->values.empty() && opt->values.front() > 0.)
+            limit = limit > 0. ? std::min(limit, opt->values.front()) : opt->values.front();
+    }
+    return limit;
+}
+
+bool vfa_belt_speed_exceeded(const Calib_Params& p, const DynamicPrintConfig& printer)
+{
+    const double limit = vfa_belt_speed_limit(printer);
+    if (p.mode != CalibMode::Calib_VFA_Tower || limit <= 0. || p.step <= 0.)
+        return false;
+    // The discrete band interpolation rounds to a whole step; include the
+    // final rounded speed so no band advertises above the configured limit.
+    return std::max(p.end, p.start + std::round((p.end - p.start) / p.step) * p.step) > limit + EPSILON;
+}
+
 Calib_Params calib_default_params(CalibMode mode, const DynamicPrintConfig& printer, bool bowden)
 {
     Calib_Params p;
@@ -67,7 +95,18 @@ Calib_Params calib_default_params(CalibMode mode, const DynamicPrintConfig& prin
         break;
     }
     case CalibMode::Calib_Retraction_tower: p.start = 0; p.end = 2; p.step = 0.1; break;
-    case CalibMode::Calib_VFA_Tower: p.start = 40; p.end = 200; p.step = 10; break;
+    case CalibMode::Calib_VFA_Tower: {
+        p.start = 40; p.end = 200; p.step = 10;
+        const double limit = vfa_belt_speed_limit(printer);
+        if (limit > 0. && limit < p.end) {
+            // Keep at least four useful increments where possible (a 50 mm/s
+            // belt gets 20,30,40,50 instead of claiming to reach 200).
+            p.step = limit >= 50. ? 10. : (limit >= 30. ? 5. : 1.);
+            p.end = std::floor(limit / p.step) * p.step;
+            p.start = std::max(11., std::min(40., p.end - 3. * p.step));
+        }
+        break;
+    }
     case CalibMode::Calib_Input_shaping_freq:
         p.freqStartX = p.freqStartY = 15;
         p.freqEndX = p.freqEndY = 110;
@@ -127,7 +166,13 @@ CalibParamsError check_calib_params(const Calib_Params& p, const DynamicPrintCon
         return E::None;
     }
     case CalibMode::Calib_Retraction_tower: return p.start < 0 || p.step <= 0 || p.end < p.start + p.step ? E::Range : E::None;
-    case CalibMode::Calib_VFA_Tower: return p.start <= 10 || p.step <= 0 || p.end < p.start + p.step ? E::Range : E::None;
+    case CalibMode::Calib_VFA_Tower: {
+        if (p.start <= 10 || p.step <= 0 || p.end < p.start + p.step)
+            return E::Range;
+        if (vfa_belt_speed_exceeded(p, printer))
+            return E::Range;
+        return E::None;
+    }
     case CalibMode::Calib_Input_shaping_freq:
         if (p.freqStartX < 0 || p.freqEndX > 500 || p.freqStartX >= p.freqEndX ||
             (!rrf && (p.freqStartY < 0 || p.freqEndY > 500 || p.freqStartY >= p.freqEndY)))

@@ -931,6 +931,18 @@ void PythonInterpreter::shutdown()
 
     log_and_restore_python_stdio();
 
+    // Daemon and native workers can still unwind through pybind11 after the
+    // threading join. Check attached states with the GIL held at process exit.
+    PyThreadState* current = PyThreadState_Get();
+    for (auto* state = PyInterpreterState_ThreadHead(PyThreadState_GetInterpreter(current));
+         state; state = PyThreadState_Next(state)) {
+        if (state != current) {
+            BOOST_LOG_TRIVIAL(warning) << "Skipping Python finalization with another thread state attached";
+            abandon();
+            return;
+        }
+    }
+
     BOOST_LOG_TRIVIAL(info) << "Finalizing Python interpreter";
     m_interpreter.reset();
     BOOST_LOG_TRIVIAL(info) << "Python interpreter finalized";

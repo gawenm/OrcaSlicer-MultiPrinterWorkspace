@@ -669,7 +669,10 @@ namespace Slic3r
         if (!dev_id.empty() && wxTheApp) {
             auto& app = GUI::wxGetApp();
             const auto* plate = GUI::selected_print_plate(app.plater());
-            if (app.preset_bundle && plate && plate->printer_profile().assigned()) {
+            if (get_current_printer_agent_id() == MOONRAKER_PRINTER_AGENT_ID) {
+                if (!app.preset_bundle || dev_id != GUI::moonraker_target(plate, *app.preset_bundle))
+                    return false;
+            } else if (app.preset_bundle && plate && plate->printer_profile().assigned()) {
                 const auto agent_id = GUI::plate_printer_agent_id(plate, *app.preset_bundle);
                 if (agent_id.empty() || agent_id != get_current_printer_agent_id())
                     return false;
@@ -1215,7 +1218,11 @@ namespace Slic3r
 
         std::string last_machine = m_restore_plate_machine;
         // An assigned Bambu plate restores only its own physical binding.
-        if (assigned && agent_id == BBL_PRINTER_AGENT_ID) {
+        if (agent_id == MOONRAKER_PRINTER_AGENT_ID) {
+            if (!wxTheApp || !GUI::wxGetApp().preset_bundle)
+                return;
+            last_machine = GUI::moonraker_target(plate, *GUI::wxGetApp().preset_bundle);
+        } else if (assigned && agent_id == BBL_PRINTER_AGENT_ID) {
             const auto& bound_machine = plate->printer_profile().physical_printer_id;
             if (!last_machine.empty() && last_machine != bound_machine) {
                 m_restore_last_machine = false;

@@ -157,6 +157,52 @@ static ExPolygons get_print_object_bottom_layer_expolygons(const PrintObject &pr
         Slic3r::append(ex_polygons, closing_ex(region->slices.surfaces, float(SCALED_EPSILON)));
     return ex_polygons;
 }
+// Slice All can run while another plate owns the GUI's material and speed caches.
+static const std::string* brim_material(const Print& print, size_t slot)
+{
+    const auto &types = print.config().filament_type.values;
+    const size_t index = slot == 0 ? 0 : slot - 1;
+    return index < types.size() ? &types[index] : nullptr;
+}
+
+static double brim_max_speed(const PrintObject& object)
+{
+    const auto &base = object.print()->full_print_config();
+    const auto &overrides = object.model_object()->config.get();
+    // Captured profiles and object overrides can deserialize as nullable,
+    // non-nullable, or scalar variants. The previous unconditional nullable
+    // casts could dereference null, notably for small_support_perimeter_speed.
+    // Read the common vector base (or scalar), and inherit a nil/missing
+    // override from this plate's print config, never the GUI's global config.
+    auto read = [](const ConfigOption *opt, double reference) -> double {
+        if (const auto* v = dynamic_cast<const ConfigOptionVector<FloatOrPercent>*>(opt)) {
+            if (!v->values.empty())
+                return v->values.front().get_abs_value(reference);
+        } else if (const auto* v = dynamic_cast<const ConfigOptionFloatOrPercent*>(opt)) {
+            return v->get_abs_value(reference);
+        } else if (const auto* v = dynamic_cast<const ConfigOptionVector<double>*>(opt)) {
+            if (!v->values.empty())
+                return v->values.front();
+        } else if (const auto* v = dynamic_cast<const ConfigOptionFloat*>(opt)) {
+            return v->value;
+        }
+        return std::numeric_limits<double>::quiet_NaN();
+    };
+    auto speed = [&](const char *key, double reference = 0.) -> double {
+        double v = read(overrides.option(key), reference);
+        if (!std::isfinite(v))
+            v = read(base.option(key), reference);
+        return std::isfinite(v) && v > 0. ? v : 0.;
+    };
+    const double outer = speed("outer_wall_speed");
+    const double support = speed("support_speed");
+    double maximum = std::max({speed("inner_wall_speed"), outer, speed("sparse_infill_speed"),
+                               speed("internal_solid_infill_speed"), speed("top_surface_speed"), support});
+    maximum = std::max({maximum, speed("small_perimeter_speed", outer),
+                        speed("small_support_perimeter_speed", support)});
+    return maximum > 0. ? maximum : 250.;
+}
+
 //BBS adhesion coefficients from print object class
 double getadhesionCoeff(const PrintObject* printObject)
 {
@@ -177,8 +223,8 @@ double getadhesionCoeff(const PrintObject* printObject)
         if (modelVolume->is_precise_seam()) continue; // non-printing helper geometry
         for (auto iter = extrudersFirstLayer.begin(); iter != extrudersFirstLayer.end(); iter++) {
             if (modelVolume->extruder_id() == *iter) {
-                if (Model::extruderParamsMap.find(modelVolume->extruder_id()) != Model::extruderParamsMap.end()) {
-                    std::string filament_type = Model::extruderParamsMap.at(modelVolume->extruder_id()).materialName;
+                if (const auto *material = brim_material(*print, *iter)) {
+                    std::string filament_type = *material;
                     double adhesion_coefficient = 1.0; // Default value
                     MaterialType::get_adhesion_coefficient(filament_type, adhesion_coefficient);
                     adhesionCoeff = adhesion_coefficient;
@@ -299,7 +345,7 @@ bool compSecondMoment(const ExPolygons& expolys, double& smExpolysX, double& smE
     return true;
 }
 //BBS: config brimwidth by group of volumes
-double configBrimWidthByVolumeGroups(double adhesion, double maxSpeed, const std::vector<ModelVolume*> modelVolumePtrs, const ExPolygons& expolys, double &groupHeight)
+double configBrimWidthByVolumeGroups(const Print& print, double adhesion, double maxSpeed, const std::vector<ModelVolume*> modelVolumePtrs, const ExPolygons& expolys, double &groupHeight)
 {
     // height of a group of volumes
     double height = 0;
@@ -334,7 +380,14 @@ double configBrimWidthByVolumeGroups(double adhesion, double maxSpeed, const std
     const double& bboxX = bbox2.size()(0);
     const double& bboxY = bbox2.size()(1);
     double thermalLength = sqrt(bboxX * bboxX + bboxY * bboxY) * SCALING_FACTOR;
-    double thermalLengthRef = Model::getThermalLength(modelVolumePtrs);
+    double thermalLengthRef = 1250.;
+    for (const auto *volume : modelVolumePtrs) {
+        double length = 200.;
+        if (const auto *material = brim_material(print, volume->extruder_id()))
+            MaterialType::get_thermal_length(*material, length);
+        if (length > 0.)
+            thermalLengthRef = std::min(thermalLengthRef, length);
+    }
 
     double height_to_area = std::max(height / Ixx * (bbox2.size()(1) * SCALING_FACTOR), height / Iyy * (bbox2.size()(0) * SCALING_FACTOR)) * height / 1920;
     double brim_width = adhesion * std::min(std::min(std::max(height_to_area * maxSpeed, thermalLength * 8. / thermalLengthRef * std::min(height, 30.) / 30.), 18.), 1.5 * thermalLength);
@@ -676,7 +729,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
             Polygons           holes_support;
             if (objectWithExtruder.second == extruderNo && brimToWrite.at(object->id()).obj) {
                 double             adhesion = getadhesionCoeff(object);
-                double             maxSpeed = Model::findMaxSpeed(object->model_object());
+                double             maxSpeed = brim_max_speed(*object);
                 // BBS: brims are generated by volume groups
                 for (const auto& volumeGroup : object->firstLayerObjGroups()) {
                     // find volumePtrs included in this group
@@ -699,7 +752,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
                     double groupHeight = 0.;
                     // config brim width in auto-brim mode
                     if (has_brim_auto) {
-                        double brimWidthRaw = configBrimWidthByVolumeGroups(adhesion, maxSpeed, groupVolumePtrs, volumeGroup.slices, groupHeight);
+                        double brimWidthRaw = configBrimWidthByVolumeGroups(print, adhesion, maxSpeed, groupVolumePtrs, volumeGroup.slices, groupHeight);
                         brim_width = scale_(floor(brimWidthRaw / flowWidth / 2) * flowWidth * 2);
                     }
                     ExPolygons volume_group_slices_efc;
@@ -821,9 +874,18 @@ static ExPolygons outer_inner_brim_area(const Print& print,
 
     std::vector<Polygons> extruder_unprintable_area = print.get_extruder_printable_polygons();
     const size_t extruder_count = print.config().nozzle_diameter.size();
-    // Orca: if per-extruder print area is not specified, use the whole bed as printable area for all extruders
-    if (extruder_unprintable_area.empty())
-        extruder_unprintable_area.resize(extruder_count, Polygons{Model::getBedPolygon()});
+    // The global speed map may describe another plate in a mixed-printer project.
+    // Brim footprints here are still in plate-local coordinates.
+    if (extruder_unprintable_area.empty()) {
+        Polygons bed{Polygon::new_scale(print.config().printable_area.values)};
+        const auto &points = print.config().bed_exclude_area.values;
+        Polygons keepouts;
+        for (size_t i = 0; i + 4 <= points.size(); i += 4)
+            keepouts.emplace_back(Polygon::new_scale(Pointfs(points.begin() + i, points.begin() + i + 4)));
+        if (!keepouts.empty())
+            bed = diff(bed, keepouts);
+        extruder_unprintable_area.resize(extruder_count, bed);
+    }
     const size_t physical_extruder_count = std::max<size_t>(
         extruder_count, extruder_unprintable_area.size());
     if (print.has_wipe_tower() && !print.get_fake_wipe_tower().outer_wall.empty()) {

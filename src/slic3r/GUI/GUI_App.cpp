@@ -4438,13 +4438,9 @@ bool GUI_App::use_printer_agents()
 {
     if (preset_bundle) {
         const auto* plate = selected_print_plate(plater());
-        const auto& config = plate && plate->printer_profile().assigned() ?
-            plate->printer_profile().config : preset_bundle->printers.get_edited_preset().config;
-        if (config.has("printer_connection_mode") && preset_bundle->get_vendor_type(config) != VendorType::Marlin_BBL) {
-            const auto mode = config.opt_enum<PrinterConnectionMode>("printer_connection_mode");
-            if (mode != PrinterConnectionMode::Inherit)
-                return mode == PrinterConnectionMode::PrinterAgent;
-        }
+        const auto mode = plate_connection_mode(plate ? &plate->printer_profile() : nullptr, *preset_bundle);
+        if (mode != PrinterConnectionMode::Inherit)
+            return mode == PrinterConnectionMode::PrinterAgent;
     }
     return app_config->get_bool("use_printer_agents");
 }
@@ -4513,11 +4509,11 @@ void GUI_App::switch_printer_agent()
                     sel->get_access_code() != (apikey.empty() && effective_agent_id != MOONRAKER_PRINTER_AGENT_ID ? "88888888" : apikey);
                 const bool scheme_changed = assigned && sel && sel->local_use_ssl != boost::istarts_with(print_host, "https://");
                 if (!sel || sel->get_dev_id() != dev_id || access_code_changed || scheme_changed) {
-                    if (assigned && sel && sel->get_dev_id() != dev_id)
+                    if ((assigned || effective_agent_id == MOONRAKER_PRINTER_AGENT_ID) && sel && sel->get_dev_id() != dev_id)
                         m_device_manager->set_selected_machine("");
                     select_machine(effective_agent_id);
                 }
-            } else if (assigned) {
+            } else if (assigned || effective_agent_id == MOONRAKER_PRINTER_AGENT_ID) {
                 m_device_manager->set_selected_machine("");
                 m_agent->set_user_selected_machine("");
             }
@@ -4604,7 +4600,7 @@ void GUI_App::select_machine(const std::string& agent_id)
 
     std::string print_host = host_cfg->opt_string("print_host");
     if (print_host.empty()) {
-        if (assigned)
+        if (assigned || agent_id == MOONRAKER_PRINTER_AGENT_ID)
             return;
         // Orca: a printer bound from the Device tab is kept as a device of the agent rather than in
         // the preset's print_host. Select it when it is the agent's only one, as

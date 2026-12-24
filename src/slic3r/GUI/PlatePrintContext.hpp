@@ -13,6 +13,7 @@
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
 
 #include <utility>
+#include <string>
 #include <vector>
 
 namespace Slic3r::GUI {
@@ -103,7 +104,7 @@ inline DynamicPrintConfig* plate_print_host_config(const PlatePrinterProfile* pr
     const auto matches_plate = [&](const DynamicPrintConfig& candidate) {
         for (const char* key : {"printer_model", "printer_variant", "gcode_flavor", "nozzle_diameter",
                                 "printable_area", "printable_height", "belt_printer", "belt_printer_infinite_y",
-                                "belt_rotation_axis", "belt_angle"}) {
+                                "belt_slice_rotation", "belt_slice_rotation_angle"}) {
             const ConfigOption* saved = profile->config.option(key);
             const ConfigOption* option = candidate.option(key);
             if ((saved == nullptr) != (option == nullptr) ||
@@ -126,6 +127,13 @@ inline DynamicPrintConfig* plate_print_host_config(const PartPlate* plate, Prese
     return plate_print_host_config(plate ? &plate->printer_profile() : nullptr, bundle);
 }
 
+inline PrinterConnectionMode plate_connection_mode(const PlatePrinterProfile* profile, PresetBundle& bundle)
+{
+    const auto& config = profile && profile->assigned() ? profile->config : bundle.printers.get_edited_preset().config;
+    const auto* mode = config.option<ConfigOptionEnum<PrinterConnectionMode>>("printer_connection_mode");
+    return mode ? mode->value : PrinterConnectionMode::Inherit;
+}
+
 inline std::string plate_printer_agent_id(const PlatePrinterProfile* profile, PresetBundle& bundle)
 {
     const auto* config = plate_print_host_config(profile, bundle);
@@ -135,10 +143,11 @@ inline std::string plate_printer_agent_id(const PlatePrinterProfile* profile, Pr
     const auto* agent = config->option<ConfigOptionString>("printer_agent");
     const auto* third_party_host = config->option<ConfigOptionBool>("bbl_use_printhost");
     const bool is_bambu = bundle.get_vendor_type(*config) == VendorType::Marlin_BBL;
-    const auto& routing = profile && profile->assigned() ? profile->config : *config;
-    if (!is_bambu && routing.has("printer_connection_mode") &&
-        routing.opt_enum<PrinterConnectionMode>("printer_connection_mode") == PrinterConnectionMode::PrintHost)
+    const auto mode = plate_connection_mode(profile, bundle);
+    if (mode == PrinterConnectionMode::PrintHost)
         return ORCA_PRINTER_AGENT_ID;
+    if (mode == PrinterConnectionMode::PrinterAgent && is_bambu)
+        return agent && !agent->value.empty() ? agent->value : BBL_PRINTER_AGENT_ID;
     const bool use_third_party_host = profile && profile->assigned() && is_bambu && third_party_host && third_party_host->value;
     if (agent && !agent->value.empty() && !(use_third_party_host && agent->value == BBL_PRINTER_AGENT_ID))
         return agent->value;
@@ -150,10 +159,44 @@ inline std::string plate_printer_agent_id(const PartPlate* plate, PresetBundle& 
     return plate_printer_agent_id(plate ? &plate->printer_profile() : nullptr, bundle);
 }
 
+enum class DeviceTabRoute { PrintHost, Bambu, PrinterAgent };
+
+inline DeviceTabRoute plate_device_tab_route(const PlatePrinterProfile* profile, PresetBundle& bundle, bool application_agents)
+{
+    const auto mode = plate_connection_mode(profile, bundle);
+    const bool assigned = profile && profile->assigned();
+    if (assigned || mode != PrinterConnectionMode::Inherit) {
+        const auto id = plate_printer_agent_id(profile, bundle);
+        if (id == BBL_PRINTER_AGENT_ID)
+            return DeviceTabRoute::Bambu;
+        if (id.empty() || (id == ORCA_PRINTER_AGENT_ID && (assigned || mode == PrinterConnectionMode::PrintHost)))
+            return DeviceTabRoute::PrintHost;
+        return DeviceTabRoute::PrinterAgent;
+    }
+    if (application_agents) {
+        const auto id = plate_printer_agent_id(profile, bundle);
+        if (id != ORCA_PRINTER_AGENT_ID && id != BBL_PRINTER_AGENT_ID && !id.empty())
+            return DeviceTabRoute::PrinterAgent;
+    }
+    if (bundle.use_bbl_device_tab())
+        return DeviceTabRoute::Bambu;
+    return application_agents ? DeviceTabRoute::PrinterAgent : DeviceTabRoute::PrintHost;
+}
+
 inline std::string plate_print_host_device_id(const DynamicPrintConfig& config)
 {
     const auto& host = config.opt_string("print_host");
     return host.empty() ? std::string{} : MachineObject::dev_id_from_address(host, config.opt_string("printhost_port"));
+}
+
+// A Moonraker agent can manage unrelated printers. Only the local preset's
+// address identifies which one belongs to this plate, even in a single-printer project.
+inline std::string moonraker_target(const PartPlate* plate, PresetBundle& bundle)
+{
+    if (plate_printer_agent_id(plate, bundle) != MOONRAKER_PRINTER_AGENT_ID)
+        return {};
+    const auto* config = plate_print_host_config(plate, bundle);
+    return config ? plate_print_host_device_id(*config) : std::string{};
 }
 
 } // namespace Slic3r::GUI

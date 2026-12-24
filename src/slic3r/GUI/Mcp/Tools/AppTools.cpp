@@ -216,7 +216,20 @@ json app_state(AutomationRuntime& runtime)
                         {"process", bundle.prints.get_selected_preset_name()},
                         {"filaments", std::move(filaments)}};
 
+    state["project_presets"] = state["presets"];
+    state["presets_scope"] = "project";
     PartPlateList& plates = plater->get_partplate_list();
+    if (plates.get_plate_count() > 0) {
+        const auto &profile = plates.get_curr_plate()->printer_profile();
+        if (profile.assigned()) {
+            const auto &config = profile.config;
+            const auto *names = config.option<ConfigOptionStrings>("filament_settings_id");
+            state["presets"] = {{"printer", config.opt_string("printer_settings_id")},
+                                {"process", config.opt_string("print_settings_id")},
+                                {"filaments", names != nullptr ? json(names->values) : json::array()}};
+            state["presets_scope"] = "plate";
+        }
+    }
     state["plates"]       = {{"count", plates.get_plate_count()}, {"current", plates.get_curr_plate_index()}};
     // The current plate's toolpaths, as the Preview shows them; null without any, or while the Preview
     // still holds another plate's.
@@ -486,7 +499,7 @@ void register_app_tools(CommandCatalog& catalog, [[maybe_unused]] bool cad)
         "`sidebar_width`, `legend_collapsed`, `gcode_window`, projection, section and the display switches labels, overhangs, "
         "outline, wireframe, gridlines, axes and navigator, under the names `view_set` takes them). "
         "The project: current tab and mode, printer technology, name, path and unsaved changes, "
-        "selected printer/process/filament presets, plates (count, current), object count, the selection (objects, the "
+         "selected printer/process/filament presets (plate when assigned, otherwise project, identified by presets_scope), project_presets always global, plates (count, current), object count, the selection (objects, the "
         "instances `[[object, instance]]` they are selected in and, when parts rather than whole instances are selected, "
         "parts `[[object, part]]`, in the indices `object_select` takes; `wipe_tower` when a prime tower is selected; canvas is the 3D "
         "view it belongs to), slicing state, "

@@ -79,6 +79,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <math.h>
 #include <memory>
 #include <sstream>
@@ -160,6 +161,22 @@ namespace fs = boost::filesystem;
 namespace Slic3r {
 
 namespace {
+// Export-local state without changing the GCode class layout. The export
+// pipeline can move across threads; lock the map and key it by live instance.
+// Scope the entry to _do_export so cancellation and exceptions erase it.
+std::mutex engraved_belt_temp_mutex;
+std::map<const GCode*, int> engraved_belt_temp_state;
+struct EngravedBeltTempScope {
+    explicit EngravedBeltTempScope(const GCode *g) : gcode(g) {
+        std::lock_guard<std::mutex> lock(engraved_belt_temp_mutex);
+        engraved_belt_temp_state[gcode] = -1;
+    }
+    ~EngravedBeltTempScope() {
+        std::lock_guard<std::mutex> lock(engraved_belt_temp_mutex);
+        engraved_belt_temp_state.erase(gcode);
+    }
+    const GCode *gcode;
+};
 
 // Follow XY commands in a generated G-code block. This deliberately handles
 // only standard motion/modal commands: an opaque macro that moves the head is
@@ -3434,6 +3451,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     const bool skip_config_block = print.config().gcode_skip_config_block;
     const WipeTowerType wipe_tower_type = print.wipe_tower_type();
     m_calib_config.clear();
+    EngravedBeltTempScope engraved_temp_scope(this);
     // Orca: Calibration overrides are reapplied after object/region settings in _extrude().
     // Keep inward wiping from masking retraction and pressure advance artifacts.
     switch (print.calib_mode()) {
@@ -6187,6 +6205,53 @@ std::string GCode::process_layer_change_gcode(const Print &print, coordf_t print
 // Layer::id() into initial-layer temperature selection, the spiral vase probe,
 // gradual interpolation and cooling.  Correct first-layer treatment comes from
 // the height above the belt, which is evaluated per point.
+std::string GCode::emit_engraved_belt_temperature(const Print &print, const std::vector<LayerToPrint> &layers, int tool)
+{
+    if (!m_config.belt_printer.value || print.calib_mode() != CalibMode::Calib_Temp_Tower ||
+        print.calib_params().test_model < 1)
+        return {};
+    const int first_temp = int(lround(print.calib_params().start));
+    const int last_temp = int(lround(print.calib_params().end));
+    int section_temp = -1;
+    for (const LayerToPrint &ltp : layers) {
+        // Ignore ghost layers, but include material in a brim-only band.
+        const bool emits = (ltp.object_layer != nullptr && !ltp.object_layer->lslices.empty()) ||
+            (ltp.support_layer != nullptr && !ltp.support_layer->support_fills.empty()) ||
+            (ltp.belt_brim_band != nullptr && !ltp.belt_brim_band->fills.empty());
+        if (!emits) continue;
+        const PrintObject *obj = ltp.original_object != nullptr ? ltp.original_object : ltp.object();
+        int value = -1, consumed = 0;
+        if (obj == nullptr || sscanf(obj->model_object()->name.c_str(), "temp_%d%n", &value, &consumed) != 1 ||
+            size_t(consumed) != obj->model_object()->name.size() ||
+            value < last_temp || value > first_temp || (first_temp - value) % 5 != 0)
+            throw Slic3r::SlicingError(_(L("Invalid engraved belt temperature calibration section.")));
+        if (section_temp >= 0 && section_temp != value)
+            throw Slic3r::SlicingError(_(L("Engraved belt temperature calibration sections overlap in slicing height. Increase their spacing.")));
+        section_temp = value;
+    }
+    if (section_temp < 0)
+        return {};
+    // Fail closed on a duplicated, skipped, reversed or interleaved zone.
+    // Each temperature must own a disjoint chronological extrusion interval.
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(engraved_belt_temp_mutex);
+        const auto it = engraved_belt_temp_state.find(this);
+        if (it == engraved_belt_temp_state.end())
+            throw Slic3r::SlicingError(_(L("Engraved belt temperature calibration export state is missing.")));
+        int &previous = it->second;
+        if (previous < 0) {
+            if (section_temp != first_temp)
+                throw Slic3r::SlicingError(_(L("Engraved belt temperature calibration does not begin at the requested temperature.")));
+        } else if (section_temp != previous && section_temp != previous - 5) {
+            throw Slic3r::SlicingError(_(L("Engraved belt temperature calibration sections are out of order.")));
+        }
+        changed = section_temp != previous;
+        previous = section_temp;
+    }
+    return writer().set_temperature(unsigned(section_temp), changed, tool);
+}
+
 LayerResult GCode::process_belt_brim_layer(
     const Print                     &print,
     const std::vector<LayerToPrint> &layers,
@@ -6267,6 +6332,8 @@ LayerResult GCode::process_belt_brim_layer(
 
     if (! m_config.layer_change_gcode.value.empty())
         gcode += this->process_layer_change_gcode(print, print_z, most_used_extruder, layer_tools.has_wipe_tower && m_wipe_tower);
+
+    gcode += this->emit_engraved_belt_temperature(print, layers, int(extruder_id));
 
     // Objects sharing this apron Z may use different brim filaments; print each in its own tool.
     for (const unsigned int brim_extruder : layer_tools.extruders) {
@@ -6811,6 +6878,10 @@ LayerResult GCode::process_layer(
             // Name the tool printing the tower: on a multi-tool printer a bare M104 goes to
             // whichever tool the firmware considers active.
             const int tool = m_writer.filament() ? static_cast<int>(m_writer.filament()->id()) : -1;
+            if (m_config.belt_printer.value && print.calib_params().test_model >= 1) {
+                gcode += this->emit_engraved_belt_temperature(print, layers, tool);
+                break;
+            }
             // ORCA-Belt: the sectioned variant prints each temperature as its
             // own object in native belt orientation, with the temperature
             // encoded in the object name ("temp_230") — step per object

@@ -455,6 +455,7 @@ struct ArrangeStart
     json                                  settings;
     json                                  skipped = json::array(); // plates the all-plates arrange leaves alone
     std::string                           note;
+    bool                                  mixed_all = false;
     std::set<std::pair<int, std::string>> notifications;           // shown before it started
     int                                   fill_object = -1;
     bool                                  copies      = false;
@@ -520,8 +521,12 @@ ArrangeStart start_arrange(Plater& plater, const json& args)
     start.settings              = arrange_settings_json(settings);
     start.settings["by_object"] = settings.is_seq_print;
 
-    // A plate whose print sequence differs from the project's is arranged with automatic spacing on
-    // its own (init_arrange_params()), and left alone by the all-plates arrange (prepare_all()).
+    // In a mixed workspace the all-plates job packs each assigned plate
+    // independently, including local print sequences. Only the homogeneous
+    // multi-bed packer skips plates whose sequence differs from the project.
+    start.mixed_all = plate < 0 && !fill && plates.has_printer_profiles();
+    if (start.mixed_all)
+        start.note = "Arranged each nonempty unlocked plate independently using its printer profile; unfit plates retain their original positions.";
     for (int i = 0; i < plates.get_plate_count(); ++i) {
         PartPlate* pp   = plates.get_plate(i);
         bool       same = true;
@@ -529,9 +534,12 @@ ArrangeStart start_arrange(Plater& plater, const json& args)
         if (i == plate && !same && settings.distance > 0.f)
             start.note += std::string(start.note.empty() ? "" : " ") + plate_name +
                           "'s print sequence differs from the project's, so its spacing was automatic.";
-        if (plate < 0 && !fill && !pp->empty() && (pp->is_locked() || !same))
+        if (plate < 0 && !fill && !pp->empty() && (pp->is_locked() || (!start.mixed_all && !same) ||
+                                                   (start.mixed_all && pp->is_all_instances_unprintable())))
             start.skipped.push_back({{"plate", i},
-                                     {"reason", pp->is_locked() ? "locked" : "its print sequence differs from the project's; arrange it by index"}});
+                                     {"reason", pp->is_locked() ? "locked" :
+                                         start.mixed_all ? "no printable instances" :
+                                                           "its print sequence differs from the project's; arrange it by index"}});
     }
 
     start.notifications = shown_notifications(plater);
@@ -587,7 +595,8 @@ json arrange_reply(Plater& plater, const ArrangeStart& start)
     json notes = json::array();
     for (const NotificationSummary& n : plater.get_notification_manager()->summaries())
         if ((n.level == "warning" || n.level == "error" || n.type == int(NotificationType::CustomNotification)) &&
-            start.notifications.count({n.type, n.text}) == 0)
+            (start.notifications.count({n.type, n.text}) == 0 ||
+                (start.mixed_all && n.type == int(NotificationType::BBLPlateInfo))))
             notes.push_back({{"level", n.level}, {"text", n.text}});
     if (!notes.empty())
         out["notifications"] = std::move(notes);

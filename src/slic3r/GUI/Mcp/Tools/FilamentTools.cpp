@@ -18,12 +18,14 @@
 #include "slic3r/GUI/Operations/Outcome.hpp"
 #include "slic3r/GUI/Operations/PresetOps.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/PresetComboBoxes.hpp"
 
 #include "libslic3r/Config.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/FilamentMixer.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -37,6 +39,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <cstdio>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -97,8 +100,83 @@ ToolResult set_filament_colour(const json& args, ToolContext& ctx)
 
 // filament_list: the filament list as the sidebar shows it, a row per slot in config order (the physical filaments,
 // then the mixed ones), with the flushing its Flushing volumes and Purge mode buttons set. UI thread.
-json filament_list()
+// Read the captured plate config, not the unrelated project sidebar bundle.
+json plate_filament_list(const DynamicPrintConfig &config, int plate_idx)
 {
+    const auto *colours = config.option<ConfigOptionStrings>("filament_colour");
+    const auto *names = config.option<ConfigOptionStrings>("filament_settings_id");
+    const auto *types = config.option<ConfigOptionStrings>("filament_type");
+    const auto *mixed = config.option<ConfigOptionBools>("filament_is_mixed");
+    const auto *components = config.option<ConfigOptionStrings>("filament_mixed_components");
+    const auto *ratios = config.option<ConfigOptionStrings>("filament_mixed_sublayer_ratios");
+    const auto *gradient = config.option<ConfigOptionBools>("filament_mixed_gradient");
+    const auto *range = config.option<ConfigOptionStrings>("filament_mixed_gradient_range");
+    const auto *curve = config.option<ConfigOptionStrings>("filament_mixed_gradient_curve");
+    const auto *per_part = config.option<ConfigOptionBools>("filament_mixed_gradient_per_part");
+    auto str_at = [](const ConfigOptionStrings *opt, size_t i) -> std::string {
+        return opt != nullptr && i < opt->values.size() ? opt->values[i] : std::string();
+    };
+    auto bool_at = [](const ConfigOptionBools *opt, size_t i) {
+        return opt != nullptr && i < opt->values.size() && opt->values[i] != 0;
+    };
+    const size_t count = colours != nullptr ? colours->values.size() : 0;
+    std::vector<std::string> physical_types;
+    for (size_t i = 0; i < count; ++i)
+        if (!bool_at(mixed, i))
+            physical_types.push_back(str_at(types, i));
+    std::vector<size_t> broken;
+    if (mixed != nullptr && components != nullptr) {
+        broken = check_mixed_filament_integrity(mixed->values, components->values, physical_types.size());
+        auto mismatches = check_mixed_filament_type_consistency(mixed->values, components->values, physical_types);
+        broken.insert(broken.end(), mismatches.begin(), mismatches.end());
+    }
+    json rows = json::array();
+    for (size_t i = 0; i < count; ++i) {
+        const bool is_mixed = bool_at(mixed, i);
+        json row{{"filament_slot", i + 1}, {"mixed", is_mixed}, {"colour", colours->values[i]}};
+        if (!is_mixed) {
+            row["preset"] = str_at(names, i);
+            row["type"] = str_at(types, i);
+        } else {
+            const auto parts = parse_mixed_components(str_at(components, i));
+            std::vector<int> percentages;
+            if (!parts.empty())
+                for (auto ratio : parse_mixed_ratios(str_at(ratios, i), parts.size()))
+                    percentages.push_back(int(ratio * 100 + 0.5));
+            row["components"] = parts;
+            row["ratios"] = percentages;
+            row["gradient"] = nullptr;
+            if (bool_at(gradient, i) && parts.size() == 2) {
+                CNumericLocalesSetter locale;
+                float bottom = 0, top = 0;
+                const bool first_at_bottom = std::sscanf(str_at(range, i).c_str(), "%f,%f", &bottom, &top) != 2 || bottom > top;
+                row["gradient"] = {{"bottom", first_at_bottom ? parts[0] : parts[1]},
+                                   {"top", first_at_bottom ? parts[1] : parts[0]},
+                                   {"per_part", bool_at(per_part, i)},
+                                   {"curve", parse_gradient_curve(str_at(curve, i)).points.empty() ? "linear" : "custom"}};
+            }
+            row["broken"] = std::find(broken.begin(), broken.end(), i) != broken.end();
+        }
+        rows.push_back(std::move(row));
+    }
+    const auto *multiplier = config.option<ConfigOptionFloats>("flush_multiplier");
+    const auto *matrix = config.option<ConfigOptionFloats>("flush_volumes_matrix");
+    return {{"scope", "plate"}, {"plate", plate_idx}, {"filaments", std::move(rows)},
+            {"flush_multiplier", multiplier != nullptr ? json(multiplier->values) : json()},
+            {"flush_volumes_matrix", matrix != nullptr ? json(matrix->values) : json()},
+            {"prime_volume_mode", config.has("prime_volume_mode") ? json(config.opt_serialize("prime_volume_mode")) : json()}};
+}
+
+json filament_list(bool project_scope)
+{
+    if (!project_scope) {
+        auto &plates = ui_plater().get_partplate_list();
+        if (plates.get_plate_count() > 0) {
+            const auto &profile = plates.get_curr_plate()->printer_profile();
+            if (profile.assigned())
+                return plate_filament_list(profile.config, plates.get_curr_plate_index());
+        }
+    }
     Sidebar&                        sidebar    = ui_plater().sidebar();
     PresetBundle&                   bundle     = *wxGetApp().preset_bundle;
     const std::vector<std::string>& colours    = bundle.project_config.option<ConfigOptionStrings>("filament_colour")->values;
@@ -139,7 +217,7 @@ json filament_list()
         rows.push_back(std::move(row));
     }
     const DynamicPrintConfig settings = project_settings();
-    json                     out{{"filaments", std::move(rows)},
+    json                     out{{"scope", "project"}, {"filaments", std::move(rows)},
                                  {"flush_multiplier", settings.option<ConfigOptionFloats>("flush_multiplier")->values},
                                  {"flush_volumes_matrix", settings.option<ConfigOptionFloats>("flush_volumes_matrix")->values},
                                  {"prime_volume_mode", settings.opt_serialize("prime_volume_mode")}};
@@ -283,7 +361,9 @@ void register_filament_tools(CommandCatalog& catalog)
     // Dial's section Filament.
     catalog.add(inspect_tool(
         "filament_list", L("List the filaments"),
-        "Read the filament list as the sidebar shows it. filaments has a row per slot in config order, the physical "
+        "Read the selected plate's captured filament list, or the project/global list if unassigned or scope=project. "
+        "The response scope identifies which config was read; editing commands continue to act on project slots. "
+        "filaments has a row per slot in config order, the physical "
         "filaments first, then the mixed ones: `filament_slot` (1-based), mixed, colour (#RRGGBB) and, for a physical "
         "filament, preset and type; for a mixed filament, components (the physical slots it mixes, 1-based, 0 for one "
         "deleted), ratios (whole percentages, as `filament_add_mixed` takes them), gradient (null, or `{bottom, top: the "
@@ -294,11 +374,12 @@ void register_filament_tools(CommandCatalog& catalog)
         "order over every slot, before the multiplier: the dialog shows each entry multiplied by its nozzle's multiplier, "
         "and the G-code purges that product) and `prime_volume_mode`, with `prime_volume_modes` where the printer offers a "
         "choice. The printer keeps all of it across new projects and restarts; a saved project keeps its own.",
-        object_schema({}),
-        [](const json&, ToolContext& ctx) {
-            return ToolResult::ok(ctx.run_ui([] {
+        object_schema({{"scope", {{"type", "string"}, {"enum", {"plate", "project"}}}}}),
+        [](const json& args, ToolContext& ctx) {
+            const bool project_scope = args.value("scope", std::string("plate")) == "project";
+            return ToolResult::ok(ctx.run_ui([project_scope] {
                 ui_plater();
-                return filament_list();
+                return filament_list(project_scope);
             }));
         }));
     catalog.add(reaching({"add_filament_slot"},

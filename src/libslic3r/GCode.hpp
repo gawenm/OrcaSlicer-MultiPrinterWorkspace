@@ -484,6 +484,9 @@ protected:
     // Layer::id()-based logic the ordinary path relies on.  Its layer change G-code
     // uses process_layer_change_gcode(), so an apron band counts in the running
     // printed mass like an object layer.
+    // Engraved belt temp coupons may have brim-only layers. Dispatch by the
+    // real emitting object, not nominal layer height or an empty ghost layer.
+    std::string emit_engraved_belt_temperature(const Print &print, const std::vector<LayerToPrint> &layers, int tool);
     LayerResult process_belt_brim_layer(
         const Print                     &print,
         const std::vector<LayerToPrint> &layers,

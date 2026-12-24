@@ -3073,8 +3073,36 @@ void GLCanvas3D::select_plate()
 
 void GLCanvas3D::update_volumes_colors_by_extruder()
 {
-    if (m_config != nullptr)
-        m_volumes.update_colors_by_extruder(m_config);
+    if (m_config == nullptr)
+        return;
+    // Restore project defaults first, including objects moved off assigned plates.
+    m_volumes.update_colors_by_extruder(m_config);
+    auto *plater = wxGetApp().plater();
+    if (plater == nullptr || m_model == nullptr)
+        return;
+    auto &plates = plater->get_partplate_list();
+    if (!plates.has_printer_profiles())
+        return;
+    std::map<int, std::vector<std::string>> plate_colours;
+    for (GLVolume *volume : m_volumes.volumes) {
+        if (volume == nullptr || volume->is_modifier || volume->is_wipe_tower ||
+            volume->volume_idx() < 0 || volume->object_idx() < 0 || volume->instance_idx() < 0)
+            continue;
+        const int index = plates.find_instance(volume->object_idx(), volume->instance_idx());
+        if (index < 0 || !plates.get_plate(index)->printer_profile().assigned())
+            continue;
+        auto [it, inserted] = plate_colours.try_emplace(index);
+        if (inserted)
+            it->second = plater->get_plate_filament_colors(index);
+        if (it->second.empty())
+            continue;
+        int slot = volume->extruder_id - 1;
+        if (slot < 0 || slot >= int(it->second.size()))
+            slot = 0;
+        ColorRGBA color;
+        if (decode_color(it->second[slot], color))
+            volume->color = color;
+    }
 }
 
 float GLCanvas3D::get_assemble_view_gizmos_left() const
@@ -3736,7 +3764,7 @@ void GLCanvas3D::render_thumbnail(ThumbnailData &           thumbnail_data,
         shader = wxGetApp().get_shader("flat");
     else
         shader = wxGetApp().get_shader("thumbnail");
-    std::vector<ColorRGBA> colors = wxGetApp().plater()->get_extruders_colors();
+    std::vector<ColorRGBA> colors = wxGetApp().plater()->get_plate_extruders_colors(thumbnail_params.plate_id);
     switch (OpenGLManager::get_framebuffers_type())
     {
     case OpenGLManager::EFramebufferType::Arb:

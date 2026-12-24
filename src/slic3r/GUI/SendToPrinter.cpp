@@ -5,6 +5,8 @@
 #include "libslic3r/Thread.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
+#include "PlatePrintContext.hpp"
+#include "slic3r/Utils/NetworkAgentFactory.hpp"
 #include "GUI_Preview.hpp"
 #include "MainFrame.hpp"
 #include "format.hpp"
@@ -904,7 +906,10 @@ void SendToPrinterDialog::on_ok(wxCommandEvent &event)
         m_comboBox_printer->SetTextLabel("");
         return;
     }
-    assert(obj_->get_dev_id() == m_printer_last_select);
+    if (obj_->get_dev_id() != m_printer_last_select ||
+        (dev->get_current_printer_agent_id() == MOONRAKER_PRINTER_AGENT_ID &&
+         m_printer_last_select != moonraker_target(selected_print_plate(m_plater), *wxGetApp().preset_bundle)))
+        return;
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", print_job: for send task, current printer id =  " << m_printer_last_select << std::endl;
     show_status(PrintDialogStatus::PrintStatusSending);
@@ -1165,9 +1170,14 @@ void SendToPrinterDialog::update_user_printer()
     wxArrayString                         machine_list_name;
     std::map<std::string, MachineObject*> option_list;
 
-    option_list = dev->get_my_machine_list(dev->get_current_printer_agent_id());
+    const auto agent_id = dev->get_current_printer_agent_id();
+    option_list = dev->get_my_machine_list(agent_id);
+    const auto target = agent_id == MOONRAKER_PRINTER_AGENT_ID ?
+        moonraker_target(selected_print_plate(m_plater), *wxGetApp().preset_bundle) : std::string{};
 
     for (auto it = option_list.begin(); it != option_list.end(); it++) {
+        if (agent_id == MOONRAKER_PRINTER_AGENT_ID && (target.empty() || it->first != target))
+            continue;
         if (it->second && (it->second->is_online() || it->second->is_connected())) {
             m_list.push_back(it->second);
         }
@@ -1186,7 +1196,7 @@ void SendToPrinterDialog::update_user_printer()
         obj = dev->get_selected_machine();
     }
 
-    if (obj) {
+    if (obj && (agent_id != MOONRAKER_PRINTER_AGENT_ID || obj->get_dev_id() == target)) {
         m_printer_last_select = obj->get_dev_id();
     } else {
         m_printer_last_select = "";

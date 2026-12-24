@@ -93,6 +93,7 @@
 #include "slic3r/plugin/PluginManager.hpp"
 #include "Plater.hpp"
 #include "PartPlate.hpp"
+#include "MPWPlateBedTypes.hpp"
 #include "ParamsDialog.hpp"
 #include "MainFrame.hpp"
 #include "format.hpp"
@@ -662,7 +663,14 @@ void Tab::create_preset_tab()
     m_hsizer->Add(m_page_view, 1, wxEXPAND | wxLEFT, 5);*/
 
     //m_btn_compare_preset->Bind(wxEVT_BUTTON, ([this](wxCommandEvent e) { compare_preset(); }));
-    m_btn_save_preset->Bind(wxEVT_BUTTON, ([this](wxCommandEvent& e) { save_preset(); }));
+    m_btn_save_preset->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (auto* print_tab = dynamic_cast<TabPrint*>(this); print_tab && print_tab->has_plate_process_config()) {
+            if (auto* plater = wxGetApp().plater())
+                plater->save_plate_process_preset(m_mode);
+            return;
+        }
+        save_preset();
+    });
     m_btn_delete_preset->Bind(wxEVT_BUTTON, ([this](wxCommandEvent& e) { delete_preset(); }));
     /*m_btn_hide_incompatible_presets->Bind(wxEVT_BUTTON, ([this](wxCommandEvent e) {
         toggle_show_hide_incompatible();
@@ -3596,7 +3604,8 @@ void TabPrint::set_plate_process_config(const DynamicPrintConfig* config, bool i
     if (!config)
         m_plate_process_config.reset();
 
-    m_btn_save_preset->Enable(!config);
+    // Assigned plates save through the dedicated, plate-aware native dialog path.
+    m_btn_save_preset->Enable(true);
     m_btn_delete_preset->Enable(!config);
     if (m_undo_btn)
         m_undo_btn->Enable(!config);
@@ -3680,12 +3689,6 @@ void TabPrint::toggle_options()
 
     m_config_manipulation.toggle_print_fff_options(display_config, int(intptr_t(m_extruder_switch->GetClientData())),
                                                    m_type < Preset::TYPE_COUNT, display_printer_config);
-
-    if (m_type == Preset::TYPE_PLATE) {
-        const auto &printer_config = m_preset_bundle->printers.get_edited_preset().config;
-        toggle_option("curr_bed_type", m_preset_bundle->is_bbl_vendor() || printer_config.opt_bool("support_multi_bed_types"), -1,
-            _L("The selected printer does not support multiple bed types."));
-    }
 
     Field *field = m_active_page->get_field("support_style");
     auto   support_type = display_config->opt_enum<SupportType>("support_type");
@@ -3988,16 +3991,9 @@ void TabPrintModel::update_model_config()
             // Reset m_config manually because there's no corresponding config in m_parent_tab->get_config()
             for (auto plate_item : m_object_configs) {
                 const DynamicPrintConfig& plate_config = plate_item.second->get();
-                BedType plate_bed_type = (BedType)0;
-                PrintSequence plate_print_seq = (PrintSequence)0;
-                if (!plate_config.has("curr_bed_type")) {
-                    // same as global
-                    const DynamicConfig& global_cfg = *m_parent_tab->get_config();
-                    if (global_cfg.has("curr_bed_type")) {
-                        BedType global_bed_type = global_cfg.opt_enum<BedType>("curr_bed_type");
-                        m_config->set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(global_bed_type));
-                    }
-                }
+                if (const auto* plate = dynamic_cast<const PartPlate*>(plate_item.first))
+                    if (m_object_configs.size() == 1 || !plate_config.has("curr_bed_type"))
+                        m_config->set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(plate->get_bed_type(true)));
                 if (!plate_config.has("first_layer_print_sequence")) {
                     m_config->set_key_value("first_layer_sequence_choice", new ConfigOptionEnum<LayerSeq>(flsAuto));
                 }
@@ -4220,6 +4216,68 @@ TabPrintPlate::TabPrintPlate(ParamsPanel* parent) :
     m_keys = concat(m_keys, plate_keys);
 }
 
+std::vector<BedType> TabPrintPlate::bed_type_options() const
+{
+    std::vector<BedType> options;
+    bool first = true;
+    auto* plater = wxGetApp().plater();
+    if (!plater || !m_preset_bundle)
+        return options;
+    for (const auto& entry : m_object_configs) {
+        const auto* plate = dynamic_cast<const PartPlate*>(entry.first);
+        if (!plate)
+            return {};
+        const auto offered = supported_plate_bed_types(*plate, *m_preset_bundle, plater->get_curr_printer_model());
+        if (first) {
+            options = offered;
+            first = false;
+        } else {
+            options.erase(std::remove_if(options.begin(), options.end(), [&](BedType type) {
+                return std::find(offered.begin(), offered.end(), type) == offered.end();
+            }), options.end());
+        }
+    }
+    return options;
+}
+
+void TabPrintPlate::toggle_options()
+{
+    TabPrint::toggle_options();
+    if (!m_active_page)
+        return;
+    const auto options = bed_type_options();
+    toggle_option("curr_bed_type", !options.empty(), -1,
+                  _L("The selected printer does not support multiple bed types."));
+    if (auto* field = dynamic_cast<Choice*>(m_active_page->get_field("curr_bed_type"))) {
+        const auto* current = m_config->option<ConfigOptionEnum<BedType>>("curr_bed_type");
+        const auto* def = print_config_def.get("curr_bed_type");
+        auto* combo = dynamic_cast<ComboBox*>(field->window);
+        if (!current || !combo)
+            return;
+        std::vector<std::string> values, labels;
+        for (size_t i = 0; i < def->enum_values.size(); ++i) {
+            const auto type = BedType(i + 1);
+            // Preserve display of an existing legacy value. Single-bed printers
+            // have a read-only control; their choices are kept for display only.
+            if (!options.empty() && type != current->value &&
+                std::find(options.begin(), options.end(), type) == options.end())
+                continue;
+            values.push_back(def->enum_values[i]);
+            labels.push_back(def->enum_labels[i]);
+        }
+        auto& opt = const_cast<ConfigOptionDef&>(field->m_opt);
+        if (values != opt.enum_values) {
+            opt.enum_values = std::move(values);
+            opt.enum_labels = std::move(labels);
+            combo->GetDropDown().Hide();
+            combo->Clear();
+            for (const auto& label : opt.enum_labels)
+                combo->Append(_(label));
+        }
+        field->set_value(boost::any(int(current->value)), false);
+    }
+}
+
 void TabPrintPlate::build()
 {
     m_presets = &m_prints;
@@ -4261,7 +4319,7 @@ void TabPrintPlate::reset_model_config()
             plate_item.second->erase(k);
         }
         auto plate = dynamic_cast<PartPlate*>(plate_item.first);
-        plate->reset_bed_type();
+        plate->set_bed_type(btDefault);
         plate->reset_skirt_start_angle();
         plate->set_print_seq(PrintSequence::ByDefault);
         plate->set_first_layer_print_sequence({});
@@ -4281,6 +4339,16 @@ void TabPrintPlate::on_value_change(const std::string& opt_key, const boost::any
     }
     if (!has_key(k))
         return;
+    if (k == "curr_bed_type" && !m_back_to_sys) {
+        const auto offered = bed_type_options();
+        const BedType selected = m_config->opt_enum<BedType>("curr_bed_type");
+        if (std::find(offered.begin(), offered.end(), selected) == offered.end()) {
+            // The displayed legacy bed type is not a new value this printer
+            // offers. Restore the target's effective value instead of writing it.
+            update_model_config();
+            return;
+        }
+    }
     if (!m_object_configs.empty())
         wxGetApp().plater()->take_snapshot((boost::format("Change Option %s") % k).str());
     bool set = true;
@@ -4289,7 +4357,7 @@ void TabPrintPlate::on_value_change(const std::string& opt_key, const boost::any
             plate_item.second->erase(k);
             auto plate = dynamic_cast<PartPlate*>(plate_item.first);
             if (k == "curr_bed_type")
-                plate->reset_bed_type();
+                plate->set_bed_type(btDefault);
             if (k == "skirt_start_angle")
                 plate->config()->erase("skirt_start_angle");
             if (k == "print_sequence")
@@ -4380,7 +4448,16 @@ void TabPrintPlate::on_value_change(const std::string& opt_key, const boost::any
     }
 
     wxGetApp().params_panel()->notify_object_config_changed();
-    update();
+    if (k == "curr_bed_type") {
+        // A plate bed-type edit does not modify the project's global preset.
+        // Refresh the background slice context and sidebar for the target.
+        auto* plater = wxGetApp().plater();
+        plater->set_plater_dirty(true);
+        update_model_config();
+        plater->update();
+        plater->sidebar().refresh_plate_presets();
+    } else
+        update();
 }
 
 void TabPrintPlate::notify_changed(ObjectBase* object)
@@ -4411,11 +4488,15 @@ void TabPrintPlate::update_custom_dirty(std::vector<std::string> &dirty_options,
             }
         }
         if (k == "curr_bed_type") {
-            DynamicConfig& global_cfg = m_preset_bundle->project_config;
-            if (global_cfg.has("curr_bed_type")) {
-                BedType global_bed_type = global_cfg.opt_enum<BedType>("curr_bed_type");
-                if (m_config->opt_enum<BedType>("curr_bed_type") != global_bed_type) {
+            for (const auto& entry : m_object_configs) {
+                const auto* plate = dynamic_cast<const PartPlate*>(entry.first);
+                if (!plate)
+                    continue;
+                const auto& profile = plate->printer_profile();
+                const auto& base = profile.assigned() ? profile.config : m_preset_bundle->project_config;
+                if (base.has("curr_bed_type") && plate->get_bed_type(true) != base.opt_enum<BedType>("curr_bed_type")) {
                     dirty_options.push_back(k);
+                    break;
                 }
             }
         }
@@ -8253,8 +8334,9 @@ bool Tab::tree_sel_change_delayed(wxCommandEvent& event)
     //BBS: GUI refactor
     Page* page = nullptr;
     const auto sel_item = m_tabctrl->GetSelection();
-    // BBS: bold selection
-    //OutputDebugStringA("tree_sel_change_delayed ");
+    // A deferred event can arrive while the page list is being rebuilt.
+    if (sel_item < 0 || sel_item >= m_tabctrl->GetCount())
+        return false;
     //OutputDebugStringA(m_title.c_str());
     m_tabctrl->SetItemBold(sel_item, true);
     const auto selection = sel_item >= 0 ? m_tabctrl->GetItemText(sel_item) : "";

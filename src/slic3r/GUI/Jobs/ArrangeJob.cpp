@@ -9,6 +9,8 @@
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
+#include "libslic3r/GCode/WipeTowerEstimate.hpp"
+#include "libslic3r/FilamentMixer.hpp"
 
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
@@ -69,11 +71,12 @@ void set_arrange_polygon_bed_exclusion_extruders(ArrangePolygon &polygon, const 
     if (preset_bundle == nullptr)
         return;
 
-    const DynamicPrintConfig &project_config = preset_bundle->project_config;
+    const bool assigned = plate.printer_profile().assigned();
+    const DynamicPrintConfig &project_config = assigned ? config : preset_bundle->project_config;
     // Automatic Bambu mapping may be recalculated after arrangement or differ
     // between destination plates. Leave it unresolved so every nozzle volume
     // is checked rather than embedding a temporary assignment in the item.
-    if (preset_bundle->is_bbl_vendor() &&
+    if ((assigned ? plate.printer_profile().is_bambu : preset_bundle->is_bbl_vendor()) &&
         is_auto_filament_map_mode(plate.get_real_filament_map_mode(project_config)))
         return;
 
@@ -182,14 +185,18 @@ static double arranged_object_gap(const arrangement::ArrangeParams& params, cons
 // anyway. params.compacted_tower says whether the tower is compacted at all; once grown,
 // params.compacted_tower_growth holds by how much (scaled) the polygon now reaches past the tower's
 // own zone, which the arranger needs to find the tower's Y span again.
-static void grow_compacted_wipe_tower(arrangement::ArrangePolygon& ap, arrangement::ArrangeParams& params, const ArrangePolygons& placed)
+static void grow_compacted_wipe_tower(arrangement::ArrangePolygon& ap, arrangement::ArrangeParams& params, const ArrangePolygons& placed,
+                                      const DynamicPrintConfig* local_config = nullptr)
 {
     if (!params.compacted_tower || ap.poly.contour.points.empty())
         return;
 
     // The config init_arrange_params() read params from.
     Plater*            plater = wxGetApp().plater();
-    const PrintConfig& config = plater->get_partplate_list().get_current_fff_print().config();
+    PrintConfig effective_config;
+    if (local_config != nullptr)
+        effective_config.apply(*local_config, true);
+    const PrintConfig& config = local_config != nullptr ? effective_config : plater->get_partplate_list().get_current_fff_print().config();
     // The tower's polygon holds its brim already, both the one of a tower already there and the
     // estimated one, so only the margin for the line width is left to add.
     const Polygons footprint = offset(ap.poly.contour, float(scale_(compacted_tower_footprint_padding(config, 0.))));
@@ -199,7 +206,7 @@ static void grow_compacted_wipe_tower(arrangement::ArrangePolygon& ap, arrangeme
     if (zone.empty())
         return;
     const double   clearance = compacted_tower_arrange_clearance(placed, params, zone.body_radius);
-    const coord_t  growth    = scaled(std::max(0., clearance - arranged_object_gap(params, placed, plater->config())));
+    const coord_t  growth    = scaled(std::max(0., clearance - arranged_object_gap(params, placed, local_config ? local_config : plater->config())));
     const Polygons grown     = offset(zone.hull, float(growth), jtRound, scale_(0.1));
     if (grown.empty())
         return;
@@ -580,12 +587,12 @@ void ArrangeJob::prepare_wipe_tower()
 
 
 //BBS: prepare current part plate for arranging
-void ArrangeJob::prepare_partplate() {
+void ArrangeJob::prepare_partplate(int plate_index) {
     clear_input();
 
     PartPlateList& plate_list = m_plater->get_partplate_list();
-    PartPlate* plate = plate_list.get_curr_plate();
-    current_plate_index = plate_list.get_curr_plate_index();
+    PartPlate* plate = plate_list.get_plate(plate_index);
+    current_plate_index = plate_index;
     assert(plate != nullptr);
 
     if (plate->empty())
@@ -614,6 +621,10 @@ void ArrangeJob::prepare_partplate() {
         {
             bool in_plate = plate->contain_instance(oidx, inst_idx) ||
                             (!m_mixed_printers && plate->intersect_instance(oidx, inst_idx));
+            // Do not interpret another printer's material IDs using this plate's
+            // filament array. Non-printable items are never moved in a mixed workspace.
+            if (m_mixed_printers && (!in_plate || !mo->printable || !mo->instances[inst_idx]->printable))
+                continue;
             ArrangePolygon&& ap = prepare_arrange_polygon(mo->instances[inst_idx], plate);
 
             ArrangePolygons& cont = mo->instances[inst_idx]->printable ?
@@ -635,14 +646,32 @@ void ArrangeJob::prepare_partplate() {
         }
     }
 
-    // BBS
-    if (auto wti = get_wipe_tower(*m_plater, current_plate_index)) {
-        ArrangePolygon&& ap = get_wipetower_arrange_poly(&wti, params, m_selected);
-        m_unselected.emplace_back(std::move(ap));
-    }
-
     const DynamicPrintConfig current_config = m_plate_config.empty() ?
         wxGetApp().preset_bundle->full_config() : m_plate_config;
+    // For a captured plate, the displayed GL wipe tower may have been built
+    // from the global printer. Estimate the fixed local tower with the same
+    // config and eligibility test as its slice, including smooth timelapse.
+    if (m_mixed_printers && !params.is_belt) {
+        const auto* mixed_opt = current_config.option<ConfigOptionBools>("filament_is_mixed");
+        const bool has_mixed = mixed_opt && has_any_mixed_filament(mixed_opt->values);
+        const auto slots = plate->get_extruders(true, current_config, current_config, false);
+        if (prime_tower_is_printed(current_config, plate->get_real_print_seq(), int(slots.size()),
+                                   plate->printable_instance_size(), has_mixed)) {
+            Vec3d wt_pos, wt_size;
+            const auto expanded = plate->get_extruders(true, current_config, current_config, true);
+            auto ap = plate->estimate_wipe_tower_polygon(current_config, current_plate_index, wt_pos, wt_size, int(expanded.size()));
+            if (wt_size.x() > 0. && wt_size.y() > 0. && !ap.poly.contour.points.empty()) {
+                ap.bed_idx = 0;
+                grow_compacted_wipe_tower(ap, params, m_selected, &current_config);
+                m_unselected.emplace_back(std::move(ap));
+            }
+        }
+    } else if (!params.is_belt) {
+        if (auto wti = get_wipe_tower(*m_plater, current_plate_index)) {
+            ArrangePolygon&& ap = get_wipetower_arrange_poly(&wti, params, m_selected);
+            m_unselected.emplace_back(std::move(ap));
+        }
+    }
     const bool enable_wrapping = current_config.opt_bool("enable_wrapping_detection");
     const int arrangement_beds = m_mixed_printers ? 1 : current_plate_index + 1;
     plate_list.preprocess_exclude_areas(m_unselected, current_config, enable_wrapping, arrangement_beds, 0,
@@ -660,7 +689,7 @@ void ArrangeJob::prepare_imex_zones()
     PartPlateList& plate_list = m_plater->get_partplate_list();
     std::vector<PartPlate*> plates;
     if (only_on_partplate)
-        plates.push_back(plate_list.get_curr_plate());
+        plates.push_back(plate_list.get_plate(current_plate_index));
     else
         for (int i = 0; i < plate_list.get_plate_count(); ++i)
             if (!plate_list.get_plate(i)->is_locked())
@@ -677,11 +706,19 @@ void ArrangeJob::prepare_imex_zones()
         m_imex.beds.push_back(std::move(zones));
     }
     m_imex.adds_plates = !only_on_partplate;
-    m_imex.read_config(wxGetApp().preset_bundle->full_config());
+    m_imex.read_config(m_plate_config.empty() ?
+        wxGetApp().preset_bundle->full_config() : m_plate_config);
 }
+
+static arrangement::ArrangeParams init_arrange_params_for_plate(Plater *p, int plate_index);
 
 //BBS: add partplate logic
 void ArrangeJob::prepare()
+{
+    prepare_for_plate(m_plater->get_partplate_list().get_curr_plate_index());
+}
+
+void ArrangeJob::prepare_for_plate(int plate_index)
 {
     m_plater->get_notification_manager()->push_notification(NotificationType::ArrangeOngoing,
         NotificationManager::NotificationLevel::RegularNotificationLevel, _u8L("Arranging..."));
@@ -689,12 +726,16 @@ void ArrangeJob::prepare()
 
     auto& plates = m_plater->get_partplate_list();
     m_mixed_printers = plates.has_printer_profiles();
-    m_plate_config = m_mixed_printers ? plates.get_curr_plate()->build_print_config(*wxGetApp().preset_bundle) : DynamicPrintConfig{};
-    params = init_arrange_params(m_plater);
+    PartPlate* target = plates.get_plate(plate_index);
+    m_plate_config = m_mixed_printers ? target->build_print_config(*wxGetApp().preset_bundle) : DynamicPrintConfig{};
+    params = init_arrange_params_for_plate(m_plater, plate_index);
 
     //BBS update extruder params and speed table before arranging
     const DynamicPrintConfig config = m_plate_config.empty() ? wxGetApp().preset_bundle->full_config() : m_plate_config;
-    auto print_config = plates.get_current_fff_print().config();
+    PrintBase* print_base = nullptr;
+    target->get_print(&print_base, nullptr, nullptr);
+    const Print* print = dynamic_cast<const Print*>(print_base);
+    auto print_config = print ? print->config() : plates.get_current_fff_print().config();
     if (!m_plate_config.empty())
         print_config.apply(m_plate_config, true);
     const int numExtruders = config.option<ConfigOptionStrings>("filament_type")->values.size();
@@ -705,7 +746,7 @@ void ArrangeJob::prepare()
     int state = m_plater->get_prepare_state();
     if (m_mixed_printers || state == Job::JobPrepareState::PREPARE_STATE_MENU) {
         only_on_partplate = true;
-        prepare_partplate();
+        prepare_partplate(plate_index);
     } else if (state == Job::JobPrepareState::PREPARE_STATE_DEFAULT) {
         only_on_partplate = false;
         prepare_all();
@@ -778,8 +819,59 @@ void ArrangeJob::process(Ctl &ctl)
 {
     static const auto arrangestr = _u8L("Arranging");
     ctl.update_status(0, arrangestr);
-    ctl.call_on_main_thread([this]{ prepare(); }).wait();;
+    std::vector<int> indices;
+    ctl.call_on_main_thread([this, &indices] {
+        auto& plates = m_plater->get_partplate_list();
+        m_mixed_batch = plates.has_printer_profiles() &&
+            m_plater->get_prepare_state() == Job::PREPARE_STATE_DEFAULT;
+        if (m_mixed_batch) {
+            for (int i = 0; i < plates.get_plate_count(); ++i) {
+                auto* plate = plates.get_plate(i);
+                if (!plate->is_locked() && !plate->empty() && !plate->is_all_instances_unprintable())
+                    indices.push_back(i);
+            }
+        } else {
+            prepare();
+        }
+    }).get();
+    if (!m_mixed_batch) {
+        process_prepared(ctl);
+        return;
+    }
 
+    // One worker, one starting snapshot. The plate index is passed directly,
+    // rather than temporarily changing the GUI selection (and its undo stack).
+    for (int i : indices) {
+        if (ctl.was_canceled())
+            return;
+        try {
+            ctl.call_on_main_thread([this, i] { prepare_for_plate(i); }).get();
+            // A plate with any printable item of invalid geometry or excessive
+            // height is atomic: leave its whole layout unchanged.
+            if (m_selected.empty() || !m_unprintable.empty()) {
+                m_batch_failed.push_back(i);
+                continue;
+            }
+            process_prepared(ctl);
+            if (ctl.was_canceled())
+                return;
+            if (std::any_of(m_selected.begin(), m_selected.end(), [](const ArrangePolygon& ap) {
+                    return !ap.is_arranged() || ap.bed_idx != 0;
+                })) {
+                m_batch_failed.push_back(i);
+                continue;
+            }
+            m_batch_results.push_back({i, std::move(m_selected)});
+        } catch (const libnest2d::GeometryException&) {
+            m_batch_failed.push_back(i);
+        }
+    }
+    ctl.update_status(100, m_batch_failed.empty() ? _u8L("Arranging done.") :
+        _u8L("Arranging complete, but some plates could not be arranged. Reduce spacing and try again."));
+}
+
+void ArrangeJob::process_prepared(Ctl &ctl)
+{
     auto & partplate_list = m_plater->get_partplate_list();
 
     PresetBundle* preset_bundle = wxGetApp().preset_bundle;
@@ -788,7 +880,8 @@ void ArrangeJob::process(Ctl &ctl)
     const bool is_bbl = plate && plate->printer_profile().assigned() ? plate->printer_profile().is_bambu : preset_bundle->is_bbl_vendor();
     const auto* arrange_config = m_plate_config.empty() ? m_plater->config() : &m_plate_config;
     if (is_bbl && params.avoid_extrusion_cali_region && global_config.opt_bool("scan_first_layer"))
-        partplate_list.preprocess_nonprefered_areas(m_unselected, MAX_NUM_PLATES);
+        partplate_list.preprocess_nonprefered_areas(
+            m_unselected, m_mixed_printers ? 1 : MAX_NUM_PLATES);
 
     update_arrange_items(m_selected, m_unselected, arrange_config, params);
 
@@ -802,7 +895,7 @@ void ArrangeJob::process(Ctl &ctl)
     bool   enable_wrapping = global_config.option<ConfigOptionBool>("enable_wrapping_detection")->value;
     partplate_list.preprocess_exclude_areas(params.excluded_regions, global_config, enable_wrapping, 1, scale_(1), plate);
 
-    BOOST_LOG_TRIVIAL(debug) << "arrange bedpts:" << bedpts[0].transpose() << ", " << bedpts[1].transpose() << ", " << bedpts[2].transpose() << ", " << bedpts[3].transpose();
+    BOOST_LOG_TRIVIAL(debug) << "Arrange bed vertices: " << bedpts.size();
 
     params.stopcondition = [&ctl]() { return ctl.was_canceled(); };
 
@@ -815,7 +908,9 @@ void ArrangeJob::process(Ctl &ctl)
         BOOST_LOG_TRIVIAL(warning)<< "Arrange full params: "<< params.to_json();
         BOOST_LOG_TRIVIAL(info) << boost::format("arrange: items selected before arranging: %1%") % m_selected.size();
         for (auto selected : m_selected) {
-            BOOST_LOG_TRIVIAL(debug) << selected.name << ", extruder: " << selected.extrude_ids.back() << ", bed: " << selected.bed_idx << ", filemant_type:" << selected.filament_temp_type
+            BOOST_LOG_TRIVIAL(debug) << selected.name << ", extruder: " << (selected.extrude_ids.empty() ?
+        std::string("none") :
+        std::to_string(selected.extrude_ids.back())) << ", bed: " << selected.bed_idx << ", filemant_type:" << selected.filament_temp_type
                 << ", trans: " << selected.translation.transpose();
         }
         BOOST_LOG_TRIVIAL(debug) << "arrange: items unselected before arrange: " << m_unselected.size();
@@ -834,7 +929,9 @@ void ArrangeJob::process(Ctl &ctl)
     {
         BOOST_LOG_TRIVIAL(info) << boost::format("arrange: items selected after arranging: %1%") % m_selected.size();
         for (auto selected : m_selected)
-            BOOST_LOG_TRIVIAL(debug) << selected.name << ", extruder: " << selected.extrude_ids.back() << ", bed: " << selected.bed_idx
+            BOOST_LOG_TRIVIAL(debug) << selected.name << ", extruder: " << (selected.extrude_ids.empty() ?
+        std::string("none") :
+        std::to_string(selected.extrude_ids.back())) << ", bed: " << selected.bed_idx
                                      << ", bed_temp: " << selected.first_bed_temp << ", print_temp: " << selected.print_temp
                                      << ", trans: " << unscale<double>(selected.translation(X)) << ","<< unscale<double>(selected.translation(Y));
         BOOST_LOG_TRIVIAL(debug) << "arrange: items unselected after arrange: "<< m_unselected.size();
@@ -853,7 +950,8 @@ void ArrangeJob::process(Ctl &ctl)
     }
 
     // finalize just here.
-    ctl.update_status(100,
+    if (!m_mixed_batch)
+        ctl.update_status(100,
         ctl.was_canceled() ? _u8L("Arranging canceled.") :
         we_have_unpackable_items ? _u8L("Arranging complete, but some items were not able to be arranged. Reduce spacing and try again.") : _u8L("Arranging done."));
 }
@@ -870,29 +968,169 @@ static std::string concat_strings(const std::set<std::string> &strings,
         });
 }
 
+void ArrangeJob::finalize_mixed_batch(bool canceled, std::exception_ptr &eptr)
+{
+    auto& plates = m_plater->get_partplate_list();
+    auto& model = m_plater->model();
+    // Apply only results that fit their original physical plate. Re-check real
+    // instance hulls because the nesting engine models inflated 2D polygons.
+    // Never rebuild/re-home the registry: the source assignment is authoritative.
+    bool changed = false;
+    if (!canceled && !eptr) {
+        for (auto& result : m_batch_results) {
+            auto* plate = plates.get_plate(result.plate_index);
+            if (!plate || plate->is_locked()) {
+                m_batch_failed.push_back(result.plate_index);
+                continue;
+            }
+            struct SavedInstance {
+                int object;
+                int instance;
+                Geometry::Transformation transform;
+                int arrange_order;
+            };
+            std::vector<SavedInstance> saved;
+            for (size_t o = 0; o < model.objects.size(); ++o) {
+                auto* object = model.objects[o];
+                if (!object->printable)
+                    continue;
+                for (size_t n = 0; n < object->instances.size(); ++n) {
+                    auto* instance = object->instances[n];
+                    if (instance->printable && plate->contain_instance(int(o), int(n)) && !is_belt_purge_prism(object))
+                        saved.push_back({int(o), int(n), instance->get_transformation(), instance->arrange_order});
+                }
+            }
+            if (saved.size() != result.polygons.size()) {
+                m_batch_failed.push_back(result.plate_index);
+                continue;
+            }
+
+            const Vec3d origin = plate->get_origin();
+            for (auto& ap : result.polygons) {
+                ap.translation(X) += scaled<double>(origin.x());
+                ap.translation(Y) += scaled<double>(origin.y());
+                ap.apply();
+            }
+            bool fits = true;
+            for (const auto& old : saved) {
+                auto* object = model.objects[old.object];
+                object->invalidate_bounding_box();
+                if (plate->check_outside(old.object, old.instance))
+                    fits = false;
+            }
+            if (!fits) {
+                for (const auto& old : saved) {
+                    auto* object = model.objects[old.object];
+                    object->instances[old.instance]->set_transformation(old.transform);
+                    object->instances[old.instance]->arrange_order = old.arrange_order;
+                    object->invalidate_bounding_box();
+                }
+                m_batch_failed.push_back(result.plate_index);
+                continue;
+            }
+            for (const auto& old : saved)
+                plate->update_instance_exclude_status(old.object, old.instance);
+            plate->update_states();
+            plate->invalidate_exclusion_volume_preview();
+            plate->update_slice_result_valid_state(false);
+            plate->thumbnail_data.reset();
+            plate->no_light_thumbnail_data.reset();
+            plate->top_thumbnail_data.reset();
+            plate->pick_thumbnail_data.reset();
+            changed = true;
+        }
+    }
+
+    // Restoring the selected context's static model tables matters even when
+    // every arranged plate was rejected or the worker was canceled.
+    if (auto* selected = plates.get_curr_plate()) {
+        auto config = selected->build_print_config(*wxGetApp().preset_bundle);
+        auto typed = plates.get_current_fff_print().config();
+        typed.apply(config, true);
+        Model::setExtruderParams(config, int(config.option<ConfigOptionStrings>("filament_type")->values.size()));
+        Model::setPrintSpeedTable(config, typed);
+    }
+
+    if (!canceled && !m_batch_failed.empty()) {
+        std::sort(m_batch_failed.begin(), m_batch_failed.end());
+        m_batch_failed.erase(std::unique(m_batch_failed.begin(), m_batch_failed.end()), m_batch_failed.end());
+        std::string failed;
+        for (int i : m_batch_failed) {
+            if (!failed.empty()) failed += ", ";
+            failed += std::to_string(i + 1);
+        }
+        m_plater->get_notification_manager()->push_notification(NotificationType::BBLPlateInfo,
+            NotificationManager::NotificationLevel::WarningNotificationLevel,
+            GUI::format(_u8L("Arrange All could not fit plates %1%; their original positions were kept."), failed));
+    }
+    if (changed) {
+        Slic3r::LifecycleEventContext ctx;
+        ctx.code = Slic3r::LifecycleEvtCode::Ok;
+        ctx.msg = "arranged";
+        Slic3r::fire_lifecycle_event(Slic3r::LifecycleEvent::ObjectTransformed, ctx);
+        m_plater->mark_plate_toolbar_image_dirty();
+        m_plater->update_slicing_context_to_current_partplate();
+        m_plater->get_view3D_canvas3D()->reload_scene(true);
+        wxGetApp().obj_list()->reload_all_plates();
+        m_plater->update();
+    }
+    m_plater->get_notification_manager()->close_notification_of_type(NotificationType::ArrangeOngoing);
+    m_plater->m_arrange_running.store(false);
+}
+
 void ArrangeJob::finalize(bool canceled, std::exception_ptr &eptr) {
+    if (m_mixed_batch) {
+        finalize_mixed_batch(canceled, eptr);
+        return;
+    }
+    const auto cleanup_failed_arrangement = [this]() {
+        auto& plates = m_plater->get_partplate_list();
+        for (int index : m_uncompatible_plates) {
+            if (index >= 0 && index < plates.get_plate_count())
+                plates.get_plate(index)->lock(false);
+        }
+        m_uncompatible_plates.clear();
+        m_plater->get_notification_manager()->close_notification_of_type(
+            NotificationType::ArrangeOngoing);
+        m_plater->m_arrange_running.store(false);
+    };
+
+    bool geometry_failed = false;
     try {
         if (eptr)
             std::rethrow_exception(eptr);
     } catch (libnest2d::GeometryException &) {
         show_error(m_plater, _(L("Arrange failed. "
                                  "Found some exceptions when processing object geometries.")));
+        geometry_failed = true;
         eptr = nullptr;
     } catch (...) {
         eptr = std::current_exception();
     }
 
-    if (canceled || eptr)
+    if (canceled || eptr || geometry_failed) {
+        cleanup_failed_arrangement();
         return;
+    }
 
     // Nothing could be placed: leave the plates and the instances exactly as they were.
     // Rebuilding the plates would only re-home the instances by their bounds, which moves
     // a too large item to whichever plate it happens to reach over.
+    // A mixed-printer arrangement is atomic and stays on its source plate.
+    if (m_mixed_printers &&
+        (m_selected.empty() ||
+         std::any_of(m_selected.begin(), m_selected.end(),
+             [](const ArrangePolygon& ap) {
+                 return !ap.is_arranged() || ap.bed_idx != 0;
+             }))) {
+        cleanup_failed_arrangement();
+        return;
+    }
+
     const bool nothing_arranged = !m_selected.empty() &&
         std::all_of(m_selected.begin(), m_selected.end(), [](const ArrangePolygon &ap) { return !ap.is_arranged(); });
     if (nothing_arranged) {
-        m_plater->get_notification_manager()->close_notification_of_type(NotificationType::ArrangeOngoing);
-        m_plater->m_arrange_running.store(false);
+        cleanup_failed_arrangement();
         return;
     }
 
@@ -936,6 +1174,8 @@ void ArrangeJob::finalize(bool canceled, std::exception_ptr &eptr) {
     }
 
     for (ArrangePolygon& ap : m_locked) {
+        if (m_mixed_printers)
+            continue;
         beds = std::max(ap.bed_idx, beds);
 
         plate_list.postprocess_arrange_polygon(ap, false);
@@ -946,7 +1186,14 @@ void ArrangeJob::finalize(bool canceled, std::exception_ptr &eptr) {
     // Apply the arrange result to all selected objects
     for (ArrangePolygon& ap : m_selected) {
         //BBS: partplate postprocess
-        plate_list.postprocess_arrange_polygon(ap, true);
+        if (m_mixed_printers) {
+            const auto origin =
+                plate_list.get_plate(current_plate_index)->get_origin();
+            ap.translation(X) += scaled<double>(origin.x());
+            ap.translation(Y) += scaled<double>(origin.y());
+        } else {
+            plate_list.postprocess_arrange_polygon(ap, true);
+        }
 
         ap.apply();
     }
@@ -966,6 +1213,8 @@ void ArrangeJob::finalize(bool canceled, std::exception_ptr &eptr) {
     // Move the unprintable items to the last virtual bed.
     // Note ap.apply() moves relatively according to bed_idx, so we need to subtract the orignal bed_idx
     for (ArrangePolygon& ap : m_unprintable) {
+        if (m_mixed_printers)
+            continue;
         ap.bed_idx = beds + 1;
         plate_list.postprocess_arrange_polygon(ap, true);
 
@@ -1043,16 +1292,21 @@ double bed_stride_y(const Plater* plater) {
 }
 
 // call before get selected and unselected
-arrangement::ArrangeParams init_arrange_params(Plater *p)
+static arrangement::ArrangeParams init_arrange_params_for_plate(Plater *p, int plate_index)
 {
-    arrangement::ArrangeParams         params;
-    GLCanvas3D::ArrangeSettings       &settings     = p->canvas3D()->get_arrange_settings();
-    auto                              &print        = wxGetApp().plater()->get_partplate_list().get_current_fff_print();
-    const auto& profile = p->get_partplate_list().get_curr_plate()->printer_profile();
+    arrangement::ArrangeParams params;
+    GLCanvas3D::ArrangeSettings& settings = p->canvas3D()->get_arrange_settings();
+    auto& plates = p->get_partplate_list();
+    auto* plate = plates.get_plate(plate_index);
+    PrintBase* print_base = nullptr;
+    plate->get_print(&print_base, nullptr, nullptr);
+    const auto* local_print = dynamic_cast<const Print*>(print_base);
+    const auto& print = local_print ? *local_print : plates.get_current_fff_print();
+    const bool mixed = plates.has_printer_profiles();
     PrintConfig profile_config;
-    if (profile.assigned())
-        profile_config.apply(p->get_partplate_list().get_curr_plate()->build_print_config(*wxGetApp().preset_bundle), true);
-    const PrintConfig& print_config = profile.assigned() ? profile_config : print.config();
+    if (mixed)
+        profile_config.apply(plate->build_print_config(*wxGetApp().preset_bundle), true);
+    const PrintConfig& print_config = mixed ? profile_config : print.config();
 
     auto [object_skirt_offset, object_skirt_witdh] = print.object_skirt_offset();
 
@@ -1086,8 +1340,6 @@ arrangement::ArrangeParams init_arrange_params(Plater *p)
 
     int state = p->get_prepare_state();
     if (p->get_partplate_list().has_printer_profiles() || state == Job::JobPrepareState::PREPARE_STATE_MENU) {
-        PartPlateList &plate_list = p->get_partplate_list();
-        PartPlate *    plate      = plate_list.get_curr_plate();
         bool plate_same_as_global = true;
         params.is_seq_print       = plate->get_real_print_seq(&plate_same_as_global) == PrintSequence::ByObject;
         // if plate's print sequence is not the same as global, the settings.distance is no longer valid, we set it to auto
@@ -1105,6 +1357,11 @@ arrangement::ArrangeParams init_arrange_params(Plater *p)
     // clearance check of its own.
     params.compacted_tower = !params.is_seq_print && wipe_tower_sparse_layers_skipped(print_config);
     return params;
+}
+
+arrangement::ArrangeParams init_arrange_params(Plater *p)
+{
+    return init_arrange_params_for_plate(p, p->get_partplate_list().get_curr_plate_index());
 }
 
 }} // namespace Slic3r::GUI

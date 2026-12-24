@@ -12,6 +12,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <wx/event.h>
 #include <wx/uri.h>
@@ -304,6 +305,12 @@ static void ffmpeg_log_callback(void *avcl, int level, const char *fmt, va_list 
         line[--len] = '\0';
     if (len == 0)
         return;
+    // swscale repeats this warning on every frame. Preserve the first occurrence and all errors.
+    if (level == AV_LOG_WARNING && std::strstr(line, "deprecated pixel format used, make sure you did set range correctly")) {
+        static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+        if (reported.test_and_set(std::memory_order_relaxed))
+            return;
+    }
     if (level <= AV_LOG_ERROR)
         BOOST_LOG_TRIVIAL(error) << "ffmpeg: " << line;
     else if (level <= AV_LOG_WARNING)

@@ -1743,27 +1743,18 @@ void MainFrame::show_device() {
     auto& app = wxGetApp();
     auto& bundle = *app.preset_bundle;
     const auto* plate = selected_print_plate(m_plater);
-    const bool assigned = plate && plate->printer_profile().assigned();
-    const auto agent_id = assigned ? plate_printer_agent_id(plate, bundle) : std::string{};
-    const bool use_bambu_device_tab = assigned ? agent_id == BBL_PRINTER_AGENT_ID : bundle.use_bbl_device_tab();
-    const bool use_printer_agents = app.use_printer_agents() &&
-        (!assigned || (!agent_id.empty() && agent_id != ORCA_PRINTER_AGENT_ID && !use_bambu_device_tab));
-    const bool should_use_native = use_bambu_device_tab || use_printer_agents;
-
-    // The web Device page is the extra tab printer-agents mode shows alongside the native one.
-    // Printers that drive the native Bambu device tab have nothing to put in it, so they don't
-    // get it — otherwise a Bambu user sees two Device tabs, one of them permanently empty.
-    const bool want_web_device_tab = use_printer_agents && !use_bambu_device_tab;
+    const auto route = plate_device_tab_route(plate ? &plate->printer_profile() : nullptr, bundle,
+                                            app.app_config->get_bool("use_printer_agents"));
 
     // Remove the extra page before switching to any layout that shouldn't have it.
-    if (!want_web_device_tab) {
+    if (route != DeviceTabRoute::PrinterAgent) {
         if ((idx = m_tabpanel->FindPageByName(TAB_ID_MONITOR_WEB)) != wxNOT_FOUND) {
             m_printer_view_page->Show(false);
             m_tabpanel->RemovePage(idx);
         }
     }
 
-    if (use_printer_agents) {
+    if (route == DeviceTabRoute::PrinterAgent) {
         if (!m_monitor_page->in_book()) {
             if ((idx = m_tabpanel->FindPage(m_printer_view_page)) != wxNOT_FOUND) {
                 m_printer_view_page->Show(false);
@@ -1790,15 +1781,13 @@ void MainFrame::show_device() {
                                    _L("Calibration"), "tab_calibration_active");
         }
 
-        if (want_web_device_tab) {
-            if ((idx = m_tabpanel->FindPage(m_printer_view_page)) == wxNOT_FOUND) {
-                m_printer_view_page->Show(false);
-                // Immediately right of the native Device tab, not at the end of the tab bar.
-                m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_MONITOR}), TAB_ID_MONITOR_WEB,
-                                       m_printer_view_page, _L("Device (Web)"), "tab_monitor_active");
-            } else {
-                m_tabpanel->SetPageText(idx, _L("Device (Web)"));
-            }
+        if ((idx = m_tabpanel->FindPage(m_printer_view_page)) == wxNOT_FOUND) {
+            m_printer_view_page->Show(false);
+            // Immediately right of the native Device tab, not at the end of the tab bar.
+            m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_MONITOR}), TAB_ID_MONITOR_WEB,
+                                   m_printer_view_page, _L("Device (Web)"), "tab_monitor_active");
+        } else {
+            m_tabpanel->SetPageText(idx, _L("Device (Web)"));
         }
 
 #ifdef _MSW_DARK_MODE
@@ -1812,7 +1801,7 @@ void MainFrame::show_device() {
         return;
     }
 
-    if (should_use_native) {
+    if (route == DeviceTabRoute::Bambu) {
         if (m_monitor_page->in_book()) {
             fit_tab_labels(); // ORCA on printer change - same button layout
             return;
@@ -4910,7 +4899,9 @@ void MainFrame::load_printer_url()
     PresetBundle &preset_bundle = *wxGetApp().preset_bundle;
     const auto* plate = selected_print_plate(m_plater);
     const bool assigned = plate && plate->printer_profile().assigned();
-    if (!assigned && preset_bundle.use_bbl_device_tab() && !wxGetApp().use_printer_agents())
+    const auto route = plate_device_tab_route(plate ? &plate->printer_profile() : nullptr, preset_bundle,
+                                            wxGetApp().app_config->get_bool("use_printer_agents"));
+    if (route == DeviceTabRoute::Bambu)
         return;
 
     const auto* local_config = plate_print_host_config(plate, preset_bundle);
@@ -4919,16 +4910,20 @@ void MainFrame::load_printer_url()
         return;
     }
     auto cfg = *local_config;
-    if (!assigned && cfg.opt_string("print_host").empty()) {
+    if (!assigned && route == DeviceTabRoute::PrinterAgent && cfg.opt_string("print_host").empty()) {
         if (auto *device_manager = wxGetApp().getDeviceManager()) {
-            auto *machine = device_manager->get_selected_machine();
-            if (!machine) {
-                auto machines = device_manager->get_my_machine_list(device_manager->get_current_printer_agent_id());
-                if (machines.size() == 1)
-                    machine = machines.begin()->second;
+            const auto expected_agent = plate_printer_agent_id(plate, preset_bundle);
+            if (!expected_agent.empty() && expected_agent != MOONRAKER_PRINTER_AGENT_ID &&
+                device_manager->get_current_printer_agent_id() == expected_agent) {
+                auto* machine = device_manager->get_selected_machine();
+                if (!machine) {
+                    const auto machines = device_manager->get_my_machine_list(expected_agent);
+                    if (machines.size() == 1)
+                        machine = machines.begin()->second;
+                }
+                if (machine && !machine->get_dev_ip().empty())
+                    cfg.opt_string("print_host") = machine->get_dev_ip();
             }
-            if (machine && !machine->get_dev_ip().empty())
-                cfg.opt_string("print_host") = machine->get_dev_ip();
         }
     }
     wxString url = from_u8(PrintHost::get_print_host_webui(&cfg));

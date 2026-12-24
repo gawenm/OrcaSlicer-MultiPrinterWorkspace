@@ -1,3 +1,4 @@
+#include "Plater.hpp" // MPW candidate header must precede other GUI includes.
 // The place Plates: plate_list, plate_get_settings and plate_set_settings, a plate's own settings, written through
 // the code of the Plate Settings dialog and the filament grouping; the plate commands made from menu items, which
 // act on the plate a call names, else on the current plate, through the plate operations (Operations/PlateOps.hpp),
@@ -15,6 +16,8 @@
 #include "slic3r/GUI/Mcp/UiInspector.hpp"
 #include "slic3r/GUI/ActionRegistry.hpp"
 #include "slic3r/GUI/calib_dlg.hpp"
+#include "slic3r/GUI/MPWInputShapingGuard.hpp"
+#include "slic3r/GUI/MPWPlateBedTypes.hpp"
 #include "slic3r/GUI/CommandCatalog.hpp"
 #include "slic3r/GUI/CommandTypes.hpp"
 #include "slic3r/GUI/FilamentMapPanel.hpp"
@@ -42,6 +45,7 @@
 
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/calib.hpp"
+#include "libslic3r/MPWVfaSpeed.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -223,6 +227,16 @@ json plate_values(PartPlate& plate, bool effective)
     return out;
 }
 
+// The choices belong to the named plate, including when it is not selected.
+// The project settings API still uses the project's printer independently.
+std::vector<std::string> plate_bed_type_values(const PartPlate& plate)
+{
+    std::vector<std::string> values;
+    for (const BedType type : supported_plate_bed_types(plate, *wxGetApp().preset_bundle, ui_plater().get_curr_printer_model()))
+        values.push_back(ConfigOptionEnum<BedType>(type).serialize());
+    return values;
+}
+
 // plate_get_settings: every key, or those named, with the plate's own value and the one it prints with. UI thread.
 json plate_settings(const json& args)
 {
@@ -246,7 +260,7 @@ json plate_settings(const json& args)
         if (arg_bool(args, "include_meta", true)) {
             item["meta"] = option_meta(*print_config_def.get(key));
             if (key == "curr_bed_type")
-                item["meta"]["offered"] = project_offered(key);
+                item["meta"]["offered"] = plate_bed_type_values(plate);
             if (key == "filament_map_mode")
                 item["meta"]["offered"] = offered_map_modes();
         }
@@ -300,7 +314,7 @@ ToolResult set_plate_settings(const json& args, ToolContext& ctx)
                 bed_type = btDefault; // "Same as Global Plate Type"
                 if (value.is_null())
                     continue;
-                const std::vector<std::string> offered = project_offered(key);
+                const std::vector<std::string> offered = plate_bed_type_values(plate);
                 if (offered.empty())
                     throw ToolFailure("curr_bed_type: this printer has a single plate type");
                 if (!value.is_string() || std::find(offered.begin(), offered.end(), value.get<std::string>()) == offered.end())
@@ -1279,7 +1293,14 @@ json calib_result_keys(CalibMode mode, const DynamicPrintConfig& printer)
 json apply_vfa_fit(Calib_Params& params, bool auto_adjust, const PresetBundle& bundle, std::vector<std::string>& warnings)
 {
     const DynamicPrintConfig& printer = bundle.printers.get_edited_preset().config;
-    const VfaSpeedFit         fit = fit_vfa_speed(params, printer, bundle.prints.get_edited_preset().config, bundle.filaments.get_edited_preset().config,
+    // An assigned MPW plate's bundle is staged and its filament tab may still
+    // be on slot 1. Fit using the requested physical slot, as the dialog does.
+    const size_t slot = size_t(params.filament_id);
+    const Preset* filament = slot < bundle.filament_presets.size()
+        ? bundle.filaments.find_preset(bundle.filament_presets[slot], true) : nullptr;
+    if (!filament)
+        throw ToolFailure("The selected calibration filament preset is missing; select a valid physical filament first");
+    const VfaSpeedFit         fit = fit_vfa_speed(params, printer, bundle.prints.get_edited_preset().config, filament->config,
                                                   auto_adjust, vfa_candidate_layer_heights(bundle.prints, printer, params.extruder_id));
     const std::string over = "the end speed (" + num(params.end) + " mm/s) exceeds the filament's maximum volumetric speed (" +
                              num(fit.max_vol_speed) + " mm³/s)";
@@ -1430,6 +1451,9 @@ Calib_Params calib_params_from_args(const json& args, const DynamicPrintConfig& 
                               " firmware: " + boost::algorithm::join(types, ", "));
     }
 
+    if (vfa_belt_speed_exceeded(p, printer))
+        throw ToolFailure("VFA final speed band must not exceed the selected belt printer's configured XY speed limit (" +
+                          num(vfa_belt_speed_limit(printer)) + " mm/s). Choose an end speed and step within this limit.");
     if (const CalibParamsError error = check_calib_params(p, printer); error != CalibParamsError::None)
         throw ToolFailure(calib_rule(error, p, printer));
     if (mode == CalibMode::Calib_Cornering && p.end > cornering_end_limits(printer).second)
@@ -1548,16 +1572,24 @@ void register_plate_tools(CommandCatalog& catalog)
                     throw ToolFailure("Calibration tests are for filament (FFF) printers");
                 PresetBundle& bundle          = *wxGetApp().preset_bundle;
                 const bool    discard_presets = arg_string(args, "preset_changes") == "discard";
-                // Discarded edits are gone before the test runs, so its rules and defaults are the saved printer's.
-                const DynamicPrintConfig& printer = discard_presets ? bundle.printers.get_selected_preset().config :
-                                                                      bundle.printers.get_edited_preset().config;
+                const PresetBundle& context = *plater.calibration_preset_bundle();
+                const bool assigned_plate = &context != &bundle;
+                // Assigned plate snapshots are independent of global edits. Unassigned
+                // projects keep the original keep/discard behavior.
+                const DynamicPrintConfig printer = !assigned_plate && discard_presets ? context.printers.get_selected_preset().config :
+                                                                                         context.printers.get_edited_preset().config;
+                const std::string test = arg_string(args, "test");
+                if (test == "input_shaping_freq" || test == "input_shaping_damp") {
+                    if (const wxString unavailable = mpw_input_shaping_unavailable(printer); !unavailable.empty())
+                        throw ToolFailure(into_u8(unavailable));
+                }
                 std::vector<std::string> warnings;
                 Calib_Params             params = calib_params_from_args(args, printer, warnings);
                 // The dialog's filament list offers the physical filaments; a mixed slot is none of them.
-                const size_t physical = std::min(bundle.num_physical_filaments(), bundle.filament_presets.size());
+                const size_t physical = std::min(context.num_physical_filaments(), context.filament_presets.size());
                 const int    slot     = arg_int(args, "filament_slot", 1);
                 if (slot < 1 || size_t(slot) > physical)
-                    throw ToolFailure(slot >= 1 && size_t(slot) <= bundle.filament_presets.size() ?
+                    throw ToolFailure(slot >= 1 && size_t(slot) <= context.filament_presets.size() ?
                                           "Filament slot " + std::to_string(slot) + " is a mixed filament; a test prints with a " +
                                               "physical one, slot 1.." + std::to_string(physical) :
                                           "filament_slot must be 1.." + std::to_string(physical) + ", the physical filaments");
@@ -1578,19 +1610,19 @@ void register_plate_tools(CommandCatalog& catalog)
                                       {{"modified", modified}});
                 }
                 // Switching the filament tab to the test's filament must not ask about another preset's changes.
-                const std::string& slot_preset = bundle.filament_presets[size_t(slot - 1)];
-                if (!discard_presets && bundle.filaments.get_edited_preset().name != slot_preset && bundle.filaments.current_is_dirty())
+                const std::string slot_preset = context.filament_presets[size_t(slot - 1)];
+                if (!assigned_plate && !discard_presets && bundle.filaments.get_edited_preset().name != slot_preset && bundle.filaments.current_is_dirty())
                     throw ToolFailure("The filament tab edits \"" + bundle.filaments.get_edited_preset().name +
                                       "\", which has unsaved changes, and the test prints with filament slot " + std::to_string(slot) +
                                       " (\"" + slot_preset + "\"); pass preset_changes: \"discard\", or save or drop those changes first");
                 if (discard_presets && wxGetApp().has_current_preset_changes())
                     wxGetApp().discard_current_preset_changes();
-                const std::string switched_from = edit_filament_slot(slot);
+                const std::string switched_from = assigned_plate ? std::string{} : edit_filament_slot(slot);
 
                 // The journal keeps VFA's end as asked, since the fit recomputes it from the presets.
                 recorded.update(calib_params_json(args, params, printer));
                 const json adjusted = params.mode == CalibMode::Calib_VFA_Tower ?
-                                          apply_vfa_fit(params, arg_bool(args, "auto_adjust", true), bundle, warnings) :
+                                          apply_vfa_fit(params, arg_bool(args, "auto_adjust", true), context, warnings) :
                                           json();
                 const DynamicPrintConfig process_before = bundle.prints.get_edited_preset().config;
                 const DynamicPrintConfig filament_before = bundle.filaments.get_edited_preset().config;

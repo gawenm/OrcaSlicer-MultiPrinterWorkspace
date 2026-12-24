@@ -545,7 +545,10 @@ void GLVolume::render()
         return;
 
     ModelObjectPtrs &model_objects = GUI::wxGetApp().model().objects;
-    std::vector<ColorRGBA> colors = GUI::wxGetApp().plater()->get_extruders_colors();
+    auto *plater = GUI::wxGetApp().plater();
+    const int plate_idx = (!is_wipe_tower && object_idx() >= 0 && instance_idx() >= 0 && plater->get_partplate_list().has_printer_profiles()) ?
+        plater->get_partplate_list().find_instance(object_idx(), instance_idx()) : -1;
+    std::vector<ColorRGBA> colors = plater->get_plate_extruders_colors(plate_idx);
 
     simple_render(shader, model_objects, colors);
 }
@@ -842,7 +845,7 @@ int GLVolumeCollection::load_wipe_tower_preview(
     if (height == 0.0f)
         height = 0.1f;
 
-    std::vector<ColorRGBA> extruder_colors = GUI::wxGetApp().plater()->get_extruders_colors();
+    std::vector<ColorRGBA> extruder_colors = GUI::wxGetApp().plater()->get_plate_extruders_colors(plate_idx);
     std::vector<ColorRGBA> colors;
     GUI::PartPlateList& ppl = GUI::wxGetApp().plater()->get_partplate_list();
     std::vector<int> plate_extruders = ppl.get_plate(plate_idx)->get_extruders(true);
@@ -863,7 +866,9 @@ int GLVolumeCollection::load_wipe_tower_preview(
         wipe_tower_shell.merge(brim_slab);
     }
     for (int extruder_id : plate_extruders) {
-        if (extruder_id <= extruder_colors.size())
+        if (extruder_colors.empty())
+            break;
+        if (extruder_id > 0 && extruder_id <= extruder_colors.size())
             colors.push_back(extruder_colors[extruder_id - 1]);
         else
             colors.push_back(extruder_colors[0]);
@@ -904,12 +909,12 @@ int GLVolumeCollection::load_real_wipe_tower_preview(
     int plate_idx = obj_idx - 1000;
     if (wt_mesh.its.vertices.empty()) return int(this->volumes.size() - 1);
 
-    std::vector<Slic3r::ColorRGBA> extruder_colors = GUI::wxGetApp().plater()->get_extruders_colors();
+    std::vector<Slic3r::ColorRGBA> extruder_colors = GUI::wxGetApp().plater()->get_plate_extruders_colors(plate_idx);
     GUI::PartPlateList               &ppl              = GUI::wxGetApp().plater()->get_partplate_list();
     std::vector<int>                  plate_extruders  = ppl.get_plate(plate_idx)->get_extruders(true);
     std::vector<Slic3r::ColorRGBA>    colors;
-    if (!plate_extruders.empty()) {
-        if (plate_extruders.front() <= extruder_colors.size())
+    if (!plate_extruders.empty() && !extruder_colors.empty()) {
+        if (plate_extruders.front() > 0 && plate_extruders.front() <= extruder_colors.size())
             colors.push_back(extruder_colors[plate_extruders.front() - 1]);
         else
             colors.push_back(extruder_colors[0]);

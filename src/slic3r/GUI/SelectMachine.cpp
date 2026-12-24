@@ -2000,19 +2000,25 @@ void SelectMachineDialog::prepare(int print_plate_idx)
     m_plate_agent_id.clear();
     m_print_plate_id = {};
     m_plate_device_id.clear();
-    if (m_print_type == FROM_NORMAL && print_plate_idx >= 0) {
+    if (m_print_type == FROM_NORMAL) {
         auto& plates = m_plater->get_partplate_list();
-        PartPlate* plate = plates.get_plate(print_plate_idx);
+        PartPlate* plate = print_plate_idx >= 0 ? plates.get_plate(print_plate_idx) : nullptr;
         auto& bundle = *wxGetApp().preset_bundle;
+        m_plate_agent_id = plate_printer_agent_id(plate, bundle);
+        if (m_plate_agent_id == MOONRAKER_PRINTER_AGENT_ID)
+            m_plate_device_id = moonraker_target(plate, bundle);
+        m_print_info.clear();
+        m_list.clear();
+        m_printer_box->SetPrinters(m_list);
+        m_printer_last_select.clear();
         if (plate && plates.has_printer_profiles()) {
             m_print_plate_id = plate->id();
-            m_plate_agent_id = plate_printer_agent_id(plate, bundle);
             if (plate->printer_profile().assigned()) {
                 m_plate_print_config = plate->build_print_config(bundle);
                 const auto* config = plate_print_host_config(plate, bundle);
                 if (m_plate_agent_id == BBL_PRINTER_AGENT_ID)
                     m_plate_device_id = plate->printer_profile().physical_printer_id;
-                else if (config)
+                else if (config && m_plate_agent_id != MOONRAKER_PRINTER_AGENT_ID)
                     m_plate_device_id = plate_print_host_device_id(*config);
             }
         }
@@ -3659,16 +3665,21 @@ void SelectMachineDialog::on_send_print()
     if (obj_ == nullptr || obj_->get_dev_id() != m_printer_last_select)
         return;
     const auto plate_target_unchanged = [&]() {
+        if (!m_plate_agent_id.empty() && (dev->get_selected_machine() != obj_ ||
+            dev->get_current_printer_agent_id() != m_plate_agent_id || obj_->printer_agent_id != m_plate_agent_id ||
+            plate_printer_agent_id(selected_print_plate(m_plater), *wxGetApp().preset_bundle) != m_plate_agent_id))
+            return false;
+        if (m_plate_agent_id == MOONRAKER_PRINTER_AGENT_ID &&
+            (m_plate_device_id.empty() || obj_->get_dev_id() != m_plate_device_id ||
+             moonraker_target(selected_print_plate(m_plater), *wxGetApp().preset_bundle) != m_plate_device_id))
+            return false;
         if (m_print_plate_id.invalid())
             return true;
         const auto* plate = selected_print_plate(m_plater);
         if (plate == nullptr || plate->id() != m_print_plate_id ||
-            m_plater->get_partplate_list().get_curr_plate_index() != m_print_plate_idx ||
-            dev->get_current_printer_agent_id() != m_plate_agent_id || dev->get_selected_machine() != obj_)
+            m_plater->get_partplate_list().get_curr_plate_index() != m_print_plate_idx)
             return false;
         auto& bundle = *wxGetApp().preset_bundle;
-        if (plate_printer_agent_id(plate, bundle) != m_plate_agent_id)
-            return false;
         if (plate->printer_profile().assigned() && m_plate_agent_id == BBL_PRINTER_AGENT_ID)
             return plate->printer_profile().physical_printer_id == m_plate_device_id &&
                 (m_plate_device_id.empty() || obj_->get_dev_id() == m_plate_device_id) &&
@@ -3685,7 +3696,7 @@ void SelectMachineDialog::on_send_print()
         m_status_bar->set_status_text(_L("The plate or printer selection changed. Open Print plate again."));
         return;
     }
-    if (!m_plate_agent_id.empty()) {
+    if (!m_print_plate_id.invalid()) {
         if (is_blocking_printing(obj_)) {
             show_status(PrintDialogStatus::PrintStatusUnsupportedPrinter);
             return;
@@ -3783,7 +3794,7 @@ void SelectMachineDialog::on_send_print()
         BOOST_LOG_TRIVIAL(info) << "print_job: m_print_type = from_normal";
         m_print_job->m_print_type = "from_normal";
         m_print_job->set_project_name(m_current_project_name.utf8_string());
-        if (!m_plate_agent_id.empty()) {
+        if (!m_print_plate_id.invalid()) {
             m_plater->get_print_job_data(&m_print_job->job_data);
             m_print_job->job_data.is_from_plater = false;
             const auto agent = wxGetApp().getAgent()->get_printer_agent();
@@ -3950,13 +3961,14 @@ void SelectMachineDialog::update_user_machine_list()
     NetworkAgent* m_agent = wxGetApp().getAgent();
     const std::string provider = wxGetApp().get_printer_cloud_provider();
     if (m_agent && m_agent->is_user_login(provider)) {
-        boost::thread get_print_info_thread = Slic3r::create_thread([this, token = std::weak_ptr<int>(m_token), provider] {
+        boost::thread get_print_info_thread = Slic3r::create_thread([this, token = std::weak_ptr<int>(m_token), provider, expected_agent = m_plate_agent_id] {
             NetworkAgent* agent = wxGetApp().getAgent();
             unsigned int http_code;
             std::string body;
             int result = agent->get_user_print_info(&http_code, &body, provider);
-            CallAfter([token, this, result, body] {
-                if (token.expired()) {return;}
+            CallAfter([token, this, result, body, expected_agent] {
+                if (token.expired() || expected_agent != m_plate_agent_id)
+                    return;
                 if (result == 0) {
                     m_print_info = body;
                 }
@@ -4186,14 +4198,19 @@ void SelectMachineDialog::update_user_printer()
     Slic3r::DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
     if (!dev) return;
 
-    // update user print info
+    const bool matching_agent = m_plate_agent_id.empty() || dev->get_current_printer_agent_id() == m_plate_agent_id;
+    if (!matching_agent)
+        m_print_info.clear();
     if (!m_print_info.empty()) {
         dev->parse_user_print_info(m_print_info);
         m_print_info = "";
     }
 
     // update the machine list, and select a default machine
-    _collect_sorted_machines(dev, m_list, print_model_id());
+    if (matching_agent && (m_plate_agent_id != MOONRAKER_PRINTER_AGENT_ID || !m_plate_device_id.empty()))
+        _collect_sorted_machines(dev, m_list, print_model_id());
+    else
+        m_list.clear();
     if (!m_plate_device_id.empty() && m_plate_agent_id != BBL_PRINTER_AGENT_ID)
         m_list.erase(std::remove_if(m_list.begin(), m_list.end(), [this](const MachineObject* machine) {
             return machine->get_dev_id() != m_plate_device_id;
@@ -4213,7 +4230,7 @@ void SelectMachineDialog::update_user_printer()
                 update_select_layout(nullptr);
                 return;
             }
-        } else if (m_plate_agent_id == BBL_PRINTER_AGENT_ID) {
+        } else if (!m_print_plate_id.invalid() && m_plate_agent_id == BBL_PRINTER_AGENT_ID) {
             auto* compatible = unique_compatible_plate_device(print_model_id(), m_list);
             if (!compatible) {
                 m_printer_last_select.clear();
@@ -4404,6 +4421,10 @@ void SelectMachineDialog::on_selection_changed(wxCommandEvent &event)
     MachineObject* obj = nullptr;
     for (int i = 0; i < m_list.size(); i++) {
         if (i == selection) {
+
+            if (!m_plate_agent_id.empty() && (dev->get_current_printer_agent_id() != m_plate_agent_id ||
+                m_list[i]->printer_agent_id != m_plate_agent_id))
+                return;
 
             //check lan mode machine
             if (m_list[i]->is_lan_mode_printer() && !m_list[i]->has_access_right()) {

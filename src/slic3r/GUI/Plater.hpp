@@ -484,6 +484,7 @@ public:
     // SoftFever
     // Each test starts a new project; Prompts::Skip skips its prompts (save the project, keep or
     // discard modified presets), keeping the modified presets, for a caller that has decided both.
+    const PresetBundle* calibration_preset_bundle() const;
     void calib_pa(const Calib_Params& params, Ops::Prompts prompts = Ops::Prompts::Ask);
     //ORCA: Add pattern parameter to calib_flowrate
     void calib_flowrate(bool is_linear, int pass, InfillPattern pattern = ipArchimedeanChords, int filament_id = 0, int extruder_id = 0,
@@ -762,8 +763,10 @@ public:
     void set_plate_bed_type(BedType type);
     void set_plate_physical_printer(const std::string& device_id);
     void set_plate_preset(Preset::Type type, const std::string& name, size_t slot = 0);
+    void set_selected_plate_printer_preset(const std::string& name);
     void update_plates_using_printer_preset(const std::string& previous_name, const std::string& saved_name);
     void set_plate_process_option(const std::string& key, const ConfigOption& value);
+    bool save_plate_process_preset(int mode);
     void change_plate_filament_count(int change);
     // What the Plate Settings dialog's OK sets on a plate: the bed type, the first and the other layers'
     // filament orders (empty for Auto), the print sequence and spiral vase (0 as the global setting,
@@ -802,6 +805,8 @@ public:
     void on_filament_count_change(size_t extruders_count);
     void on_filaments_delete(size_t extruders_count, size_t filament_id, int replace_filament_id = -1, const std::vector<unsigned char>& is_mixed_before_delete = {});
     std::vector<Slic3r::ColorRGBA> get_extruders_colors();
+    std::vector<Slic3r::ColorRGBA> get_plate_extruders_colors(int plate_idx) const;
+    std::vector<std::string> get_plate_filament_colors(int plate_idx) const;
     // BBS
     void on_bed_type_change(BedType bed_type);
 
@@ -1344,7 +1349,9 @@ private:
     void _calib_pa_pattern_gen_gcode();
     void _calib_pa_tower(const Calib_Params& params);
     void _calib_pa_select_added_objects();
-    void _calib_apply_belt_mode();
+    bool _calib_new_project(Ops::Prompts prompts, const wxString& name);
+    void _calib_mark_generated();
+    bool _calib_apply_belt_mode(bool repack_flow = false);
     // Loads the filament a calibration prints with into the filament tab, so the test edits its settings.
     bool _calib_select_filament(int filament_id);
     // Makes every test object print with that filament.

@@ -1151,7 +1151,7 @@ Polygon PartPlate::imex_wipe_tower_hull() const
     if (!preset_bundle)
         return Polygon();
 
-    const DynamicPrintConfig& print_cfg = preset_bundle->prints.get_edited_preset().config;
+    const auto print_cfg = build_print_config(*preset_bundle);
 
     // Whether a tower is PRINTED is normalize_fdm_2's rule, shared with the slicer through
     // prime_tower_is_printed() rather than re-derived here - re-deriving it is what let this
@@ -1162,7 +1162,7 @@ Polygon PartPlate::imex_wipe_tower_hull() const
     //
     // Use the plate's effective print sequence and count its printable instances. As in
     // normalize_fdm_2, each mixed slot counts once. The mixed flags are project settings.
-    const auto* mixed_opt = preset_bundle->project_config.option<ConfigOptionBools>("filament_is_mixed");
+    const auto* mixed_opt = print_cfg.option<ConfigOptionBools>("filament_is_mixed");
     const bool  has_mixed = mixed_opt != nullptr && has_any_mixed_filament(mixed_opt->values);
     if (!prime_tower_is_printed(print_cfg, get_real_print_seq(), (int) get_extruders(true, /*expand_mixed_slots=*/false).size(),
                                 printable_instance_size(), has_mixed))
@@ -1181,7 +1181,7 @@ Polygon PartPlate::imex_wipe_tower_hull() const
     // from the wrong column. No shipped preset pairs the two today.
     // plate_extruder_size is a floor, not an override; the scene passes 0, and both counts
     // come from the same object walk.
-    arrangement::ArrangePolygon ap = estimate_wipe_tower_polygon(preset_bundle->full_config(false), m_plate_index, wt_pos, wt_size, plate_extruder_size);
+    arrangement::ArrangePolygon ap = estimate_wipe_tower_polygon(print_cfg, m_plate_index, wt_pos, wt_size, plate_extruder_size);
     if (wt_size(0) <= 0. || wt_size(1) <= 0. || ap.poly.contour.points.empty())
         return Polygon();
 
@@ -4219,6 +4219,13 @@ DynamicPrintConfig PartPlate::build_print_config(PresetBundle& bundle) const
     DynamicPrintConfig config;
     if (m_printer_profile.assigned()) {
         config = m_printer_profile.config;
+        // Tower coordinates are indexed by the current project plate order.
+        // A stored preset snapshot can predate a plate move or a tower drag.
+        for (const char *key : {"wipe_tower_x", "wipe_tower_y"}) {
+            const auto *positions = bundle.project_config.option<ConfigOptionFloats>(key);
+            if (positions && !positions->values.empty())
+                config.set_key_value(key, positions->clone());
+        }
     } else if (bundle.get_printer_extruder_count() > 1) {
         auto filament_maps = get_real_filament_maps(bundle.project_config);
         auto volume_maps = get_filament_volume_maps();
@@ -4673,7 +4680,7 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 	if (plate_box.contains(instance_box))
 	{
         outside = false;
-        const DynamicPrintConfig *config = m_plater != nullptr ? m_plater->config() : nullptr;
+        const DynamicPrintConfig *config = m_printer_profile.assigned() ? &m_printer_profile.config : (m_plater != nullptr ? m_plater->config() : nullptr);
         bool checked_config_regions = false;
         if (config != nullptr) {
             const std::vector<std::vector<BedExcludeRegion>> regions_by_extruder =
@@ -5642,10 +5649,11 @@ int PartPlate::load_gcode_from_file(const std::string& filename)
 	if (f_volume_maps.empty()) {
 		f_volume_maps = preset_bundle->get_default_nozzle_volume_types_for_filaments(filament_maps);
 	}
-	DynamicPrintConfig full_config = m_printer_profile.assigned() ? m_printer_profile.config :
+	DynamicPrintConfig full_config = m_printer_profile.assigned() ? build_print_config(*preset_bundle) :
 	    preset_bundle->full_config(false, filament_maps, f_volume_maps);
 	m_print->is_BBL_printer() = m_printer_profile.assigned() ? m_printer_profile.is_bambu : preset_bundle->is_bbl_vendor();
-	full_config.apply(m_config, true);
+	if (!m_printer_profile.assigned())
+	    full_config.apply(m_config, true);
 	m_print->apply(*m_model, full_config, false);
 
 	// BBS: use backup path to save temp gcode
@@ -6478,22 +6486,20 @@ void PartPlateList::set_default_wipe_tower_pos_for_plate(int plate_idx, bool ini
     wipe_tower_x->values.resize(m_plate_list.size(), wipe_tower_x->values.front());
     wipe_tower_y->values.resize(m_plate_list.size(), wipe_tower_y->values.front());
 
-    auto printer_structure_opt = wxGetApp().preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<PrinterStructure>>("printer_structure");
-    // set the default position, the same with print config(left top)
-    float x = WIPE_TOWER_DEFAULT_X_POS;
-    float y = WIPE_TOWER_DEFAULT_Y_POS;
-    if (printer_structure_opt && printer_structure_opt->value == PrinterStructure::psI3) {
-        x = I3_WIPE_TOWER_DEFAULT_X_POS;
-        y = I3_WIPE_TOWER_DEFAULT_Y_POS;
-    }
-
-    std::string printer_type = wxGetApp().preset_bundle->printers.get_edited_preset().get_printer_type(wxGetApp().preset_bundle);
-    // Note: printer_type == "N9" and printer_structure_opt->value == PrinterStructure::psI3 can both be true
-    if (printer_type == "N9") {
-        y = N9_WIPE_TOWER_DEFAULT_Y_POS;
-    }
-
     PartPlate *part_plate = get_plate(plate_idx);
+    auto &bundle = *wxGetApp().preset_bundle;
+    auto full_config = part_plate->build_print_config(bundle);
+    const auto *structure = full_config.option<ConfigOptionEnum<PrinterStructure>>("printer_structure");
+    const bool i3 = structure && structure->value == PrinterStructure::psI3;
+    float x = i3 ? I3_WIPE_TOWER_DEFAULT_X_POS : WIPE_TOWER_DEFAULT_X_POS;
+    float y = i3 ? I3_WIPE_TOWER_DEFAULT_Y_POS : WIPE_TOWER_DEFAULT_Y_POS;
+    if (const auto *model = full_config.option<ConfigOptionString>("printer_model")) {
+        for (const auto &vendor : bundle.vendors)
+            for (const auto &machine : vendor.second.models)
+                if (machine.name == model->value && machine.model_id == "N9")
+                    y = N9_WIPE_TOWER_DEFAULT_Y_POS;
+    }
+
     Vec3d plate_origin = part_plate->get_origin();
     BoundingBoxf3 plate_bbox = part_plate->get_bounding_box();
     BoundingBoxf plate_bbox_2d(Vec2d(plate_bbox.min(0), plate_bbox.min(1)), Vec2d(plate_bbox.max(0), plate_bbox.max(1)));
@@ -6508,15 +6514,6 @@ void PartPlateList::set_default_wipe_tower_pos_for_plate(int plate_idx, bool ini
     coordf_t plate_bbox_x_max_local_coord = plate_bbox_2d.max(0) - plate_origin(0);
     coordf_t plate_bbox_y_max_local_coord = plate_bbox_2d.max(1) - plate_origin(1);
 
-    std::vector<int> filament_maps = part_plate->get_real_filament_maps(proj_cfg);
-    // Keep this composition consistent with the apply-time injection (plate volume map, else
-    // per-extruder defaults); the config below currently only feeds scalar reads, but a
-    // divergent volume map would silently mis-resolve any future per-filament read here.
-    std::vector<int> f_volume_maps = part_plate->get_filament_volume_maps();
-    if (f_volume_maps.empty()) {
-        f_volume_maps = wxGetApp().preset_bundle->get_default_nozzle_volume_types_for_filaments(filament_maps);
-    }
-    DynamicPrintConfig full_config = wxGetApp().preset_bundle->full_config(false, filament_maps, f_volume_maps);
     WipeTowerFootprint footprint = part_plate->estimate_wipe_tower_footprint(full_config, init_pos ? 2 : 0);
 
     if (!init_pos && (is_approx(footprint.width, 0.0) || is_approx(footprint.depth, 0.0))) {
@@ -6822,32 +6819,84 @@ int PartPlateList::create_plate(bool adjust_position, const PlatePrinterProfile*
 
 int PartPlateList::duplicate_plate(int index)
 {
-    // create a new plate
-    int new_plate_index = create_plate(true);
-    PartPlate* old_plate = NULL;
-    PartPlate* new_plate = NULL;
-    old_plate = get_plate(index);
-    new_plate = get_plate(new_plate_index);
+    PartPlate* old_plate = get_plate(index);
+    if (!old_plate)
+        return -1;
 
-    // get the offset between plate centers
-    Vec3d plate_to_plate_offset = new_plate->m_origin - old_plate->m_origin;
+    // Keep the original assignment, including the captured process, filament
+    // slots, machine geometry and physical printer. create_plate() performs
+    // the row layout using this profile before placing any copied objects.
+    const PlatePrinterProfile profile = old_plate->printer_profile();
+    const DynamicPrintConfig plate_config = old_plate->m_config;
+    const int new_plate_index = create_plate(true, profile.assigned() ? &profile : nullptr);
+    if (new_plate_index < 0)
+        return -1;
+    PartPlate* new_plate = get_plate(new_plate_index);
 
-    // iterate over all the objects in this plate
-    ModelObjectPtrs obj_ptrs = old_plate->get_objects_on_this_plate();
-    for (ModelObject* object : obj_ptrs){
-        // copy and move the object to the same relative position in the new plate
-        ModelObject* object_copy = m_model->add_object(*object);
-        int new_obj_id = new_plate->m_model->objects.size() - 1;
-        // go over the instances and pair with the object
-        for (size_t new_instance_id = 0; new_instance_id < object_copy->instances.size(); new_instance_id++){
-            new_plate->obj_to_instance_set.emplace(std::pair(new_obj_id, new_instance_id));
-            new_plate->invalidate_exclusion_volume_preview();
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": duplicate object into plate: index_pair [%1%,%2%], obj_id %3%") % new_obj_id % new_instance_id % object_copy->id().id;
+    // create_plate sets defaults. Restore all source plate-level overrides
+    // (including bed type, print sequence and filament mapping) afterwards.
+    new_plate->m_config = plate_config;
+    new_plate->invalidate_plate_name_texture();
+
+    // Wipe tower positions are indexed by plate, not part of m_config;
+    // preserve their source-relative coordinates on the duplicate.
+    if (m_plater && wxGetApp().preset_bundle) {
+        DynamicConfig& project = wxGetApp().preset_bundle->project_config;
+        for (const char* key : {"wipe_tower_x", "wipe_tower_y"}) {
+            auto* positions = project.opt<ConfigOptionFloats>(key);
+            if (positions && !positions->values.empty()) {
+                const double value = positions->get_at(index);
+                if (positions->values.size() <= size_t(new_plate_index))
+                    positions->resize(new_plate_index + 1);
+                positions->values[new_plate_index] = value;
+            }
         }
     }
-    new_plate->translate_all_instance(plate_to_plate_offset);
-    // update the plates
-    wxGetApp().obj_list()->reload_all_plates();
+
+    // Layer-specific pauses and custom G-code belong to the source plate, not
+    // the global preset. Copy only that plate's entries.
+    const auto custom_gcodes = m_model->plates_custom_gcodes.find(index);
+    if (custom_gcodes != m_model->plates_custom_gcodes.end())
+        m_model->plates_custom_gcodes[new_plate_index] = custom_gcodes->second;
+
+    // create_plate() can reflow existing rows. Read the origins and source
+    // membership only after that operation has finished.
+    const Vec3d plate_to_plate_offset = new_plate->m_origin - old_plate->m_origin;
+
+    // get_objects_on_this_plate returns an object pointer per instance, not
+    // per unique object. Group the authoritative membership by object instead.
+    // A model object can also own instances on other printer plates: clone
+    // that object exactly once, retaining only instances on the source plate.
+    std::map<int, std::set<int>> instances_by_object;
+    for (const auto& [obj_id, instance_id] : old_plate->obj_to_instance_set) {
+        if (old_plate->valid_instance(obj_id, instance_id))
+            instances_by_object[obj_id].insert(instance_id);
+    }
+
+    for (const auto& [obj_id, instances] : instances_by_object) {
+        ModelObject* object_copy = m_model->add_object(*m_model->objects[obj_id]);
+        const int new_obj_id = int(m_model->objects.size()) - 1;
+
+        // The clone has new IDs and retains source object/volume settings and
+        // transforms. Prune in reverse order to retain only source instances
+        // without invalidating the original instance indices.
+        for (size_t i = object_copy->instances.size(); i > 0; --i)
+            if (!instances.count(int(i - 1)))
+                object_copy->delete_instance(i - 1);
+
+        for (ModelInstance* instance : object_copy->instances)
+            instance->set_offset(instance->get_offset() + plate_to_plate_offset);
+        object_copy->invalidate_bounding_box();
+
+        // Register the translated copies through the normal membership API,
+        // including outside-volume and slice-readiness bookkeeping.
+        for (size_t i = 0; i < object_copy->instances.size(); ++i)
+            new_plate->add_instance(new_obj_id, int(i), false);
+    }
+
+    new_plate->update_slice_result_valid_state(false);
+    if (m_plater)
+        wxGetApp().obj_list()->reload_all_plates();
     return new_plate_index;
 }
 

@@ -7,6 +7,7 @@
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/PlatePrintContext.hpp"
+#include "slic3r/Utils/NetworkAgentFactory.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::GUI;
@@ -130,6 +131,23 @@ TEST_CASE("Assigned plates use the installed printer preset for networking", "[p
     bambu_host_config->set_key_value("bbl_use_printhost", new ConfigOptionBool(true));
     CHECK(plate_printer_agent_id(&bambu, bundle) == ORCA_PRINTER_AGENT_ID);
 
+    bambu_host_config->opt_string("printer_agent", true) = "test-bkbuddy";
+    bambu.config.set_deserialize_strict("printer_connection_mode", "printer_agent");
+    CHECK(plate_printer_agent_id(&bambu, bundle) == "test-bkbuddy");
+    CHECK(plate_device_tab_route(&bambu, bundle, false) == DeviceTabRoute::PrinterAgent);
+    bambu.config.set_deserialize_strict("printer_connection_mode", "print_host");
+    CHECK(plate_printer_agent_id(&bambu, bundle) == ORCA_PRINTER_AGENT_ID);
+
+    CHECK(plate_device_tab_route(&bambu, bundle, true) == DeviceTabRoute::PrintHost);
+    bambu.config.set_deserialize_strict("printer_connection_mode", "inherit");
+    CHECK(plate_device_tab_route(&bambu, bundle, false) == DeviceTabRoute::PrinterAgent);
+    CHECK(plate_device_tab_route(&belt, bundle, false) == DeviceTabRoute::PrinterAgent);
+
+    edited.set_deserialize_strict("printer_connection_mode", "print_host");
+    CHECK(plate_device_tab_route(nullptr, bundle, true) == DeviceTabRoute::PrintHost);
+    edited.set_deserialize_strict("printer_connection_mode", "printer_agent");
+    CHECK(plate_device_tab_route(nullptr, bundle, false) == DeviceTabRoute::PrinterAgent);
+
     ender.config.opt_string("printer_variant", true) = "mismatched variant";
     CHECK(plate_print_host_config(&ender, bundle) == nullptr);
     CHECK(plate_printer_agent_id(&ender, bundle).empty());
@@ -193,6 +211,48 @@ TEST_CASE("Assigned plate connection fails closed when installed hardware change
         local->config.set_key_value("belt_printer", new ConfigOptionBool(true));
         check_rejected();
     }
+}
+
+TEST_CASE("Moonraker resolves only the active preset's own address", "[PlatePrintContext][Regression][printer_agent][plate]")
+{
+    PresetBundle bundle;
+    const auto install = [&](const std::string& name, const std::string& host, PartPlate& plate) {
+        auto config = bundle.printers.default_preset().config;
+        config.opt_string("printer_settings_id", true) = name;
+        config.opt_string("printer_model", true) = name;
+        config.opt_string("printer_agent", true) = MOONRAKER_PRINTER_AGENT_ID;
+        config.set_deserialize_strict("printer_connection_mode", "printer_agent");
+        config.opt_string("print_host", true) = host;
+        PlatePrinterProfile profile{config, false};
+        profile.remove_local_settings();
+        bundle.printers.load_preset("", name, std::move(config), false);
+        plate.set_printer_profile(std::move(profile));
+    };
+    PartPlate belt, ender, inherited;
+    install("CR-30", "http://printer.example.test:7125", belt);
+    install("Ender 3", "", ender);
+    bundle.printers.select_preset_by_name("CR-30", true);
+    REQUIRE(moonraker_target(&inherited, bundle) == "printer.example.test:7125");
+    CHECK(moonraker_target(&ender, bundle).empty());
+
+    bundle.printers.select_preset_by_name("Ender 3", true);
+    REQUIRE(plate_printer_agent_id(&inherited, bundle) == MOONRAKER_PRINTER_AGENT_ID);
+    CHECK(moonraker_target(nullptr, bundle).empty());
+    CHECK(moonraker_target(&inherited, bundle).empty());
+    CHECK(moonraker_target(&ender, bundle).empty());
+    CHECK(moonraker_target(&belt, bundle) == "printer.example.test:7125");
+
+    auto& edited = bundle.printers.get_edited_preset().config;
+    edited.opt_string("print_host", true) = "https://printer.example.test";
+    edited.opt_string("printhost_port", true) = "7126";
+    CHECK(moonraker_target(&inherited, bundle) == "printer.example.test:7126");
+    CHECK(moonraker_target(&ender, bundle) == "printer.example.test:7126");
+    CHECK(moonraker_target(&belt, bundle) == "printer.example.test:7125");
+    edited.opt_string("print_host", true).clear();
+    CHECK(moonraker_target(&ender, bundle).empty());
+    edited.opt_string("print_host", true) = "printer.example.test";
+    edited.set_deserialize_strict("printer_connection_mode", "print_host");
+    CHECK(moonraker_target(&inherited, bundle).empty());
 }
 
 TEST_CASE("Unbound plate only auto-selects a unique compatible physical printer", "[printer_agent][plate]")

@@ -1,4 +1,5 @@
 #include "Plater.hpp"
+#include "MPWInputShapingGuard.hpp"
 #include "LazyPage.hpp"
 #include "../Utils/NetworkAgent.hpp"
 #include "IPrinterAgent.hpp"
@@ -82,6 +83,7 @@
 #include "slic3r/GUI/ReleaseNote.hpp"
 #include "slic3r/GUI/Jobs/Worker.hpp"
 #include "slic3r/GUI/UnsavedChangesDialog.hpp"
+#include "slic3r/GUI/SavePresetDialog.hpp"
 #include "slic3r/GUI/Printer/PrinterFileSystem.h"
 #include "slic3r/GUI/GUI_Geometry.hpp"
 #include "slic3r/GUI/Widgets/DialogButtons.hpp"
@@ -225,6 +227,7 @@
 #include "3DBed.hpp"
 #include "PartPlate.hpp"
 #include "PlatePrintContext.hpp"
+#include "slic3r/Utils/NetworkAgentFactory.hpp"
 #include "BeltPurgeTower.hpp"
 #include "IMEXFilamentPickerPopover.hpp"
 #include "Camera.hpp"
@@ -396,6 +399,27 @@ static std::string get_diameter_string(float diameter)
         if (s.back() == '.') s += '0';        // Ensure "1." → "1.0"
     }
     return s;
+}
+
+// Keep the preset's named variant only if it describes the effective nozzle(s).
+// Custom printers commonly inherit a stale printer_variant (e.g. 0.4) while
+// explicitly overriding nozzle_diameter (e.g. 0.6).
+static std::string effective_nozzle_variant(const DynamicPrintConfig& config)
+{
+    const auto* sizes = config.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto* option = config.option<ConfigOptionString>("printer_variant");
+    const std::string variant = option ? option->value : std::string{};
+    if (!sizes || sizes->values.empty())
+        return variant;
+    const std::string first = get_diameter_string(sizes->values.front());
+    const bool uniform = std::all_of(sizes->values.begin(), sizes->values.end(),
+        [&first](double value) { return get_diameter_string(value) == first; });
+    std::string physical = first;
+    if (!uniform)
+        for (size_t i = 1; i < sizes->values.size(); ++i)
+            physical += "+" + get_diameter_string(sizes->values[i]);
+    const auto prefix = variant.substr(0, variant.find_first_not_of("0123456789.+"));
+    return prefix == physical ? variant : physical;
 }
 
 template <typename T, typename OptionType>
@@ -912,6 +936,8 @@ struct Sidebar::priv
     StaticBox *     panel_nozzle_dia  = nullptr;
     Label *         label_nozzle_title= nullptr;
     ComboBox *      combo_nozzle_dia  = nullptr;
+    // Indexed by the assigned plate's variant combo; empty entry is current profile.
+    std::vector<std::string> plate_nozzle_presets;
     Label *         label_nozzle_type = nullptr; // read-only nozzle material, one-row layouts only
 
     // Printer - bed
@@ -1933,7 +1959,7 @@ bool Sidebar::priv::switch_diameter_to(const wxString &diameter)
     // The combo lists printer variants, and the variant of a mixed-nozzle machine ("0.4+0.6") is no
     // single extruder's diameter, so the preset's own variant answers first.
     const std::string &printer_variant = printer_preset.config.opt_string("printer_variant");
-    if (printer_variant == diameter.ToStdString() && !nozzles_apart) {
+    if (effective_nozzle_variant(printer_preset.config) == diameter.ToStdString() && !nozzles_apart) {
         return true;
     }
     // A named variant ("0.4 High Flow") shares its diameter with the standard profile, which selecting
@@ -3093,6 +3119,22 @@ Sidebar::Sidebar(Plater *parent)
             // instead of feeding an extruder card's combo. Deferred, because switching preset
             // rebuilds this very combo.
             const wxString diameter = p->combo_nozzle_dia->GetValue();
+            if (auto* plate = selected_print_plate(p->plater); plate && plate->printer_profile().assigned()) {
+                const int index = p->combo_nozzle_dia->GetSelection();
+                if (index >= 0 && size_t(index) < p->plate_nozzle_presets.size()) {
+                    const auto name = p->plate_nozzle_presets[size_t(index)];
+                    const auto plate_id = plate->id();
+                    if (!name.empty())
+                        p->combo_nozzle_dia->CallAfter([this, plate_id, name]() {
+                            auto* current = selected_print_plate(p->plater);
+                            if (current && current->id() == plate_id && current->printer_profile().assigned())
+                                p->plater->set_selected_plate_printer_preset(name);
+                            refresh_plate_presets(true);
+                        });
+                }
+                e.Skip();
+                return;
+            }
             p->combo_nozzle_dia->CallAfter([this, diameter]() {
                 p->is_switching_diameter = true;
                 p->switch_diameter_to(diameter);
@@ -3946,9 +3988,11 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
     auto p_mainframe = wxGetApp().mainframe;
     auto cfg = preset_bundle.printers.get_edited_preset().config;
     const bool use_printer_agents = wxGetApp().use_printer_agents();
-    const bool use_native_device_tab = preset_bundle.use_bbl_device_tab() || use_printer_agents;
     const auto* plate = selected_print_plate(p->plater);
     const bool assigned = plate && plate->printer_profile().assigned();
+
+    const auto device_route = plate_device_tab_route(plate ? &plate->printer_profile() : nullptr, preset_bundle,
+                                                    wxGetApp().app_config->get_bool("use_printer_agents"));
 
     if (preset_bundle.use_bbl_network()) {
         //only show connection button for not-BBL printer
@@ -3960,8 +4004,8 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
         p_mainframe->set_print_button_to_default(MainFrame::PrintSelectType::ePrintPlate);
     } else {
         //p->btn_connect_printer->Show();
-        // ORCA: hide the physical-printer connection button when printer agents are enabled
-        p->m_printer_connect->Show(!use_printer_agents);
+        // Moonraker needs an explicit host on this preset, including in agent mode.
+        p->m_printer_connect->Show(!use_printer_agents || plate_printer_agent_id(plate, preset_bundle) == MOONRAKER_PRINTER_AGENT_ID);
 
         // ORCA: show/hide sync-ams button based on filament sync mode
         auto agent = wxGetApp().getAgent();
@@ -3989,13 +4033,13 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
                                  : MainFrame::PrintSelectType::eSendGcode;
         }
 
-        if (!assigned && use_printer_agents)
+        if (!assigned && device_route == DeviceTabRoute::PrinterAgent)
             p_mainframe->load_printer_url();
-        else if (!assigned && !use_native_device_tab)
+        else if (!assigned && device_route == DeviceTabRoute::PrintHost)
             p_mainframe->load_printer_url(url, apikey, has_web_url ? &cfg : nullptr);
 
 
-        p_mainframe->set_print_button_to_default(assigned ? MainFrame::PrintSelectType::ePrintPlate : print_btn_type);
+        p_mainframe->set_print_button_to_default(assigned || use_printer_agents ? MainFrame::PrintSelectType::ePrintPlate : print_btn_type);
 
     }
 
@@ -4066,6 +4110,29 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
 
     p_mainframe->show_device();
     p_mainframe->m_tabpanel->SetSelection(p_mainframe->m_tabpanel->GetSelection());
+}
+
+// Use the plate's preset identities for both the dropdown and its selection handler.
+static Preset plate_compatibility_preset(const PresetCollection& collection, const DynamicPrintConfig& config)
+{
+    const bool is_printer = collection.type() == Preset::TYPE_PRINTER;
+    const auto* id = config.option<ConfigOptionString>(is_printer ? "printer_settings_id" : "print_settings_id");
+    Preset preset(collection.type(), id ? id->value : std::string{});
+    if (const Preset* installed = collection.find_preset(preset.name, false);
+        installed && installed->name == preset.name)
+        preset = *installed;
+
+    // A combined FFF config stores parents in process, filament(s), printer order.
+    // Its scalar "inherits" cannot identify the parent of both the process and the printer.
+    std::string parent = preset.inherits();
+    const auto* parents = config.option<ConfigOptionStrings>("inherits_group");
+    const auto* filaments = config.option<ConfigOptionStrings>("filament_settings_id");
+    const size_t index = is_printer && filaments ? filaments->values.size() + 1 : 0;
+    if (parents && (!is_printer || filaments) && index < parents->values.size())
+        parent = parents->values[index];
+    preset.config.apply(config);
+    Preset::inherits(preset.config) = std::move(parent);
+    return preset;
 }
 
 static std::vector<std::string> plate_preset_names(const PresetCollection& presets, const PresetWithVendorProfile& printer,
@@ -4187,24 +4254,15 @@ void Sidebar::refresh_plate_presets(bool preset_catalog_changed)
     if (switching_context)
         p->update_sync_status(nullptr);
     auto config = plate->build_print_config(bundle);
-    // Older projects may have captured a subset of options. Fill missing fields
-    // for display without changing the saved plate.
-    for (const auto& key : Preset::print_options())
-        config.option(key, true);
-    const auto printer_name = config.opt_string("printer_settings_id", true);
-    const auto process_name = config.opt_string("print_settings_id", true);
-    Preset printer(Preset::TYPE_PRINTER, printer_name);
-    if (const auto* installed = bundle.printers.find_preset(printer_name, false);
-        installed && installed->name == printer_name)
-        printer = *installed;
-    printer.config.apply(config);
-    Preset process(Preset::TYPE_PRINT, process_name);
-    if (const auto* installed = bundle.prints.find_preset(process_name, false);
-        installed && installed->name == process_name)
-        process = *installed;
-    process.config.apply(config);
+    const Preset printer = plate_compatibility_preset(bundle.printers, config);
+    const Preset process = plate_compatibility_preset(bundle.prints, config);
+    const auto& printer_name = printer.name;
+    const auto& process_name = process.name;
     const auto printer_context = bundle.printers.get_preset_with_vendor_profile(printer);
     const auto process_context = bundle.prints.get_preset_with_vendor_profile(process);
+    // Fill missing fields for display only after resolving the plate's saved settings.
+    for (const auto& key : Preset::print_options())
+        config.option(key, true);
 
     auto change_preset = [this, plate_id = plate->id()](Preset::Type type, size_t slot = 0) {
         return [this, plate_id, type, slot](const std::string& name) {
@@ -4349,8 +4407,8 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
     auto nozzle_volumes_def = project_config.def()->get("nozzle_volume_type");
     auto nozzle_volumes = project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
     auto diameters = plate_config ? std::vector<std::string>{} : bundle.printers.diameters_of_selected_printer();
-    const auto* variant_option = printer_config.option<ConfigOptionString>("printer_variant");
-    const auto diameter = variant_option ? variant_option->value : std::string{};
+    const auto diameter = effective_nozzle_variant(printer_config);
+    p->plate_nozzle_presets.clear();
     if (plate_config && std::find(diameters.begin(), diameters.end(), diameter) == diameters.end() && !diameter.empty())
         diameters.push_back(diameter);
     auto extruder_max_nozzle_count = printer_config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count");
@@ -4457,12 +4515,33 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
 
         // ORCA sync unified nozzle combo box
         p->combo_nozzle_dia->Clear();
-        for (size_t i = 0; i < diameters.size(); ++i)
-            p->combo_nozzle_dia->Append(diameters[i], {});
-        // Prefer the variant the preset names: a mixed-nozzle machine reads "0.4+0.6", which is
-        // no single extruder's diameter.
-        const int variant = p->combo_nozzle_dia->FindString(diameter);
-        p->combo_nozzle_dia->SetSelection(variant != wxNOT_FOUND ? variant : (*p->single_extruder).combo_diameter->GetSelection());
+        if (plate_config) {
+            // Never dispatch by a numeric diameter alone: custom machines can share a
+            // system base/model but differ in G-code, hardware and network identity.
+            // Show the explicit installed preset for each alternate variant.
+            p->combo_nozzle_dia->Append(from_u8(diameter), {});
+            p->plate_nozzle_presets.emplace_back();
+            const auto current_name = plate_config->opt_string("printer_settings_id");
+            for (const auto& candidate : bundle.printers) {
+                if (candidate.name == current_name || candidate.is_default || candidate.is_external ||
+                    !candidate.is_visible || candidate.printer_technology() != ptFFF ||
+                    printer_model.empty() || candidate.config.opt_string("printer_model") != printer_model)
+                    continue;
+                const auto candidate_variant = effective_nozzle_variant(candidate.config);
+                if (candidate_variant.empty() || candidate_variant == diameter)
+                    continue;
+                p->combo_nozzle_dia->Append(from_u8(candidate_variant + " - " + candidate.name), {});
+                p->plate_nozzle_presets.push_back(candidate.name);
+            }
+            p->combo_nozzle_dia->SetSelection(0);
+        } else {
+            if (!diameter.empty() && std::find(diameters.begin(), diameters.end(), diameter) == diameters.end())
+                diameters.push_back(diameter);
+            for (const auto& choice : diameters)
+                p->combo_nozzle_dia->Append(choice, {});
+            const int variant = p->combo_nozzle_dia->FindString(diameter);
+            p->combo_nozzle_dia->SetSelection(variant != wxNOT_FOUND ? variant : p->single_extruder->combo_diameter->GetSelection());
+        }
 
         // ORCA update nozzle type
         const auto& full_config = plate_config ? *plate_config : bundle.full_config();
@@ -4482,9 +4561,9 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
         p->label_nozzle_type->SetLabel(nozzle_type);
         p->label_nozzle_type->SetToolTip(nozzle_type == "-" ? "" : nozzle_type);
     }
-    // The stock device-sync handlers write to the project printer.
-    // Show the saved tool configuration while a plate profile is active.
-    p->combo_nozzle_dia->Enable(!plate_config);
+    // Assigned plate switches route through the explicit installed printer preset;
+    // other device-sync controls still write to the project printer.
+    p->combo_nozzle_dia->Enable(!plate_config || p->plate_nozzle_presets.size() > 1);
     for (auto* group : {p->left_extruder, p->right_extruder, p->single_extruder}) {
         group->Enable(!plate_config);
         if (plate_config)
@@ -7810,6 +7889,15 @@ struct Plater::priv
     static constexpr std::size_t  kKeepSliceRuns  = 1024; // far more than one Slice All's runs (MAX_PLATE_COUNT)
     static constexpr std::size_t  kKeepExportRuns = 16;
     uint64_t                      project_revision {0};
+    // A generated test is a disposable draft until the user actually changes it.
+    // This is a separate closing baseline, not a "save": retain the normal dirty
+    // state, explicit Save and crash-recovery bookkeeping.
+    struct CalibrationDraftBaseline {
+        uint64_t revision;
+        size_t snapshot_time;
+        DynamicPrintConfig config;
+    };
+    std::optional<CalibrationDraftBaseline> calibration_draft_baseline;
     uint64_t                      slice_request_seq {0};
     uint64_t                      slice_run_seq {0};
     uint64_t                      export_seq {0};
@@ -9219,14 +9307,15 @@ void Plater::priv::select_view_3D(const std::string& name, bool no_slice)
     }
     else if (name == "Preview") {
         BOOST_LOG_TRIVIAL(info) << "select preview";
-        //BBS update extruder params and speed table before slicing
-        const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
-        auto& print = q->get_partplate_list().get_current_fff_print();
-        auto print_config = print.config();
-        int numExtruders = wxGetApp().preset_bundle->filament_presets.size();
-
-        Model::setExtruderParams(config, numExtruders);
-        Model::setPrintSpeedTable(config, print_config);
+        auto &plates = q->get_partplate_list();
+        if (auto *plate = plates.get_curr_plate()) {
+            const auto config = plate->build_print_config(*wxGetApp().preset_bundle);
+            auto print_config = plates.get_current_fff_print().config();
+            print_config.apply(config, true);
+            const auto *materials = config.option<ConfigOptionStrings>("filament_type");
+            Model::setExtruderParams(config, materials ? int(materials->values.size()) : 0);
+            Model::setPrintSpeedTable(config, print_config);
+        }
         set_current_panel(preview, no_slice);
     }
     else if (name == "Assemble") {
@@ -11764,6 +11853,7 @@ void Plater::priv::delete_all_objects_from_model()
 
 void Plater::priv::reset(bool apply_presets_change, bool reload_presets)
 {
+    calibration_draft_baseline.reset();
     ++project_revision;
     // TakeSnapshot below and load_current_presets() further down each re-evaluate the
     // aggregate dirty flag against a baseline that hasn't been reset yet, so they can toggle
@@ -14864,14 +14954,15 @@ void Plater::priv::on_action_slice_plate(SimpleEvent&)
             }
         }
 
-        //BBS update extruder params and speed table before slicing
-        const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
-        auto& print = q->get_partplate_list().get_current_fff_print();
-        auto print_config = print.config();
-        int numExtruders = wxGetApp().preset_bundle->filament_presets.size();
-
-        Model::setExtruderParams(config, numExtruders);
-        Model::setPrintSpeedTable(config, print_config);
+        auto &plates = q->get_partplate_list();
+        if (auto *plate = plates.get_curr_plate()) {
+            const auto config = plate->build_print_config(*wxGetApp().preset_bundle);
+            auto print_config = plates.get_current_fff_print().config();
+            print_config.apply(config, true);
+            const auto *materials = config.option<ConfigOptionStrings>("filament_type");
+            Model::setExtruderParams(config, materials ? int(materials->values.size()) : 0);
+            Model::setPrintSpeedTable(config, print_config);
+        }
         m_slice_all = false;
         q->reslice();
         q->select_view_3D("Preview");
@@ -14915,14 +15006,15 @@ void Plater::priv::on_action_slice_all(SimpleEvent&)
             }
         }
 
-        //BBS update extruder params and speed table before slicing
-        const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
-        auto& print = q->get_partplate_list().get_current_fff_print();
-        auto print_config = print.config();
-        int numExtruders = wxGetApp().preset_bundle->filament_presets.size();
-
-        Model::setExtruderParams(config, numExtruders);
-        Model::setPrintSpeedTable(config, print_config);
+        auto &plates = q->get_partplate_list();
+        if (auto *plate = plates.get_curr_plate()) {
+            const auto config = plate->build_print_config(*wxGetApp().preset_bundle);
+            auto print_config = plates.get_current_fff_print().config();
+            print_config.apply(config, true);
+            const auto *materials = config.option<ConfigOptionStrings>("filament_type");
+            Model::setExtruderParams(config, materials ? int(materials->values.size()) : 0);
+            Model::setPrintSpeedTable(config, print_config);
+        }
         m_slice_all = true;
         m_slice_all_only_has_gcode = true;
         m_cur_slice_plate = 0;
@@ -14966,28 +15058,32 @@ void Plater::priv::open_machine_select_dialog(int plate_idx, PrintFromType print
 {
     if (print_type == PrintFromType::FROM_NORMAL) {
         auto& app = wxGetApp();
+        PartPlate* plate = partplate_list.get_selected_plate();
         if (partplate_list.has_printer_profiles()) {
-            PartPlate* plate = partplate_list.get_selected_plate();
             if (plate == nullptr || partplate_list.get_curr_plate_index() != plate_idx)
                 return;
             if (!plate->printer_profile().assigned()) {
                 show_error(q, _L("Assign a printer to this plate before sending it."));
                 return;
             }
-            app.switch_printer_agent();
-            const std::string agent_id = plate_printer_agent_id(plate, *app.preset_bundle);
-            const auto live_agent = app.getAgent() ? app.getAgent()->get_printer_agent() : nullptr;
-            if (!live_agent || live_agent->get_agent_info().id != agent_id) {
-                show_error(q, wxString::Format(_L("Printer agent %s is unavailable for this plate."), from_u8(agent_id)));
-                return;
-            }
-            if (agent_id == BBL_PRINTER_AGENT_ID && plate->printer_profile().assigned() &&
-                plate_printer_model_id(plate->printer_profile().config, *app.preset_bundle).empty()) {
-                show_error(q, _L("The Bambu printer model for this plate is unavailable. Install its printer preset."));
-                return;
-            }
-        } else {
-            app.switch_printer_agent();
+        }
+        app.switch_printer_agent();
+        const auto agent_id = plate_printer_agent_id(plate, *app.preset_bundle);
+        if (agent_id == MOONRAKER_PRINTER_AGENT_ID && moonraker_target(plate, *app.preset_bundle).empty()) {
+            show_error(q, _L("Set the Moonraker address in the printer connection settings before printing."));
+            return;
+        }
+        const auto live_agent = app.getAgent() ? app.getAgent()->get_printer_agent() : nullptr;
+        if (!live_agent || live_agent->get_agent_info().id != agent_id) {
+            BOOST_LOG_TRIVIAL(warning) << "Print dialog route unavailable: expected " << agent_id
+                                       << ", live " << (live_agent ? live_agent->get_agent_info().id : "none");
+            show_error(q, wxString::Format(_L("Printer agent %s is unavailable for this plate."), from_u8(agent_id)));
+            return;
+        }
+        if (agent_id == BBL_PRINTER_AGENT_ID && plate && plate->printer_profile().assigned() &&
+            plate_printer_model_id(plate->printer_profile().config, *app.preset_bundle).empty()) {
+            show_error(q, _L("The Bambu printer model for this plate is unavailable. Install its printer preset."));
+            return;
         }
     }
     // BBS
@@ -17916,6 +18012,92 @@ bool Plater::add_model(bool imperial_units, std::string fname)
     return loaded;
 }
 
+// Calibration dialogs and generators must agree on the selected plate, not on
+// the project-global printer that happens to be edited in the other tabs.
+const PresetBundle* Plater::calibration_preset_bundle() const
+{
+    auto* bundle = wxGetApp().preset_bundle;
+    const auto* plate = selected_print_plate(const_cast<Plater*>(this));
+    if (!bundle || !plate || !plate->printer_profile().assigned())
+        return bundle;
+
+    // The dialogs query the context repeatedly while open. Keep the staged
+    // bundle alive and rebuild only when the captured plate configuration changes.
+    static std::unique_ptr<PresetBundle> staged;
+    static DynamicPrintConfig cached;
+    const auto config = plate->build_print_config(*bundle);
+    if (!staged || config != cached) {
+        auto replacement = std::make_unique<PresetBundle>(*bundle);
+        replacement->load_config_model("Calibration plate.3mf", config);
+        cached = config;
+        staged = std::move(replacement);
+    }
+    return staged.get();
+}
+
+bool Plater::_calib_new_project(Ops::Prompts prompts, const wxString& name)
+{
+    auto& bundle = *wxGetApp().preset_bundle;
+    const auto* plate = selected_print_plate(this);
+    std::optional<DynamicPrintConfig> source;
+    try {
+        if (plate && plate->printer_profile().assigned()) {
+            source = plate->build_print_config(bundle);
+            // Validate restoration before replacing the user's existing project.
+            PresetBundle staged(bundle);
+            staged.load_config_model("Calibration plate.3mf", *source);
+        }
+    } catch (const std::exception& e) {
+        show_error(this, _L("Unable to restore the selected plate's calibration presets.") + "\n" + from_u8(e.what()));
+        return false;
+    }
+
+    if (new_project(prompts, false, name) == wxID_CANCEL)
+        return false;
+
+    if (source) {
+        try {
+            // New Project deletes the assigned plates; promote the selected plate's
+            // complete snapshot to the new project's editable global presets.
+            bundle.load_config_model("Calibration plate.3mf", *source);
+            wxGetApp().load_current_presets(false, false);
+            sync_loaded_project_filament_config(bundle.project_config);
+            sidebar().update_presets(Preset::TYPE_FILAMENT);
+            // Do not generate a test if restoration silently selected a different
+            // printer family or geometry. This is especially important on belt beds.
+            const auto& actual = bundle.printers.get_edited_preset().config;
+            for (const char* key : {"printer_model", "gcode_flavor", "belt_printer", "belt_slice_rotation", "belt_slice_rotation_angle", "nozzle_diameter"}) {
+                const auto* expected = source->optptr(key);
+                const auto* restored = actual.optptr(key);
+                if (expected && (!restored || *expected != *restored))
+                    throw std::runtime_error(std::string("Calibration printer mismatch: ") + key);
+            }
+            reset_project_dirty_initial_presets();
+            update_project_dirty_from_presets();
+        } catch (const std::exception& e) {
+            show_error(this, _L("Calibration cancelled: selected plate settings could not be restored.") + "\n" + from_u8(e.what()));
+            return false;
+        }
+    }
+    return true;
+}
+
+// Record the completed native generator's baseline only after its final edits.
+// A failed/empty generator must not mark a partially edited normal project.
+void Plater::_calib_mark_generated()
+{
+    if (model().objects.empty() || !get_project_filename().IsEmpty())
+        return;
+    p->calibration_draft_baseline = priv::CalibrationDraftBaseline{
+        p->project_revision,
+        p->undo_redo_stack_main().active_snapshot_time(),
+        wxGetApp().preset_bundle->full_config(false)
+    };
+    // The normal backup flag is deliberately retained. All later non-undo
+    // changes (settings, auxiliary files, design features) reassert this flag.
+    Slic3r::clear_other_changes(false);
+}
+
 // ORCA-Belt: belt-printer handling for the desktop calibration tests.
 //
 // Belt slicing applies a global pre-slice rotation R(angle, axis) to every
@@ -17935,7 +18117,7 @@ bool Plater::add_model(bool imperial_units, std::string fname)
 // first-layer footprint down to the belt surface.
 static bool belt_calib_rotation_params(double& angle_rad, Vec3d& axis)
 {
-    const auto& printer_config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    const auto& printer_config = wxGetApp().plater()->calibration_preset_bundle()->printers.get_edited_preset().config;
     const auto* belt_opt = printer_config.option<ConfigOptionBool>("belt_printer");
     if (belt_opt == nullptr || !belt_opt->value)
         return false;
@@ -17965,12 +18147,67 @@ static void belt_calib_flip_ringing_tower(Model &model)
         model.objects.front()->rotate(M_PI, Vec3d::UnitZ());
 }
 
-void Plater::_calib_apply_belt_mode()
+// Compact only the XY footprint, not the vertical calibration bands. On a
+// narrow/short belt the counter-rotated bounds include both the original
+// footprint and the unchanged calibration height.
+static bool belt_calib_fit_single_tower(Plater& plater)
+{
+    double angle_rad = 0.;
+    Vec3d axis = Vec3d::UnitX();
+    if (!belt_calib_rotation_params(angle_rad, axis) || plater.model().objects.size() != 1)
+        return true;
+
+    ModelObject *obj = plater.model().objects.front();
+    const auto &printer = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    const auto *area = printer.option<ConfigOptionPoints>("printable_area");
+    const auto *height = printer.option<ConfigOptionFloat>("printable_height");
+    if (area == nullptr || area->values.empty() || height == nullptr)
+        return true; // normal build-volume validation handles incomplete printer profiles.
+
+    const auto bed = get_extents(area->values);
+    // Keep space for the brim and support wedge, and a little height clearance.
+    const Vec3d limits(bed.size().x() - 10., bed.size().y() - 20., height->value - 3.);
+    const Vec3d size = obj->bounding_box_exact().size();
+    const Matrix3d rotation_abs = Eigen::AngleAxisd(angle_rad, axis).toRotationMatrix().cwiseAbs();
+    const Vec3d fixed = rotation_abs * Vec3d(0., 0., size.z());
+    const Vec3d planar = rotation_abs * Vec3d(size.x(), size.y(), 0.);
+
+    double scale = 1.;
+    for (int dim = 0; dim < 3; ++dim) {
+        if (limits[dim] <= fixed[dim]) {
+            scale = 0.;
+            break;
+        }
+        if (planar[dim] > EPSILON)
+            scale = std::min(scale, (limits[dim] - fixed[dim]) / planar[dim]);
+    }
+    if (scale >= 1. - EPSILON)
+        return true;
+
+    // Do not compress features into a tiny, meaningless speed/ringing test.
+    // Never silently switch models or truncate the calibrated height.
+    if (scale < 0.4) {
+        plater.remove(0);
+        show_error(&plater, _L("This calibration tower cannot fit the selected belt printer while retaining its calibrated height and usable test features. Choose a shorter sweep or a more compact test model."));
+        return false;
+    }
+
+    obj->scale(Vec3d(scale, scale, 1.));
+    obj->ensure_on_bed();
+    BOOST_LOG_TRIVIAL(info) << "Belt calibration: compact XY by " << scale << ", calibrated Z unchanged";
+    plater.get_notification_manager()->push_notification(
+        NotificationType::CustomNotification,
+        NotificationManager::NotificationLevel::RegularNotificationLevel,
+        _u8L("Calibration tower footprint compacted for the belt printer; the calibrated height and test range are unchanged."));
+    return true;
+}
+
+bool Plater::_calib_apply_belt_mode(bool repack_flow)
 {
     double angle_rad = 0.;
     Vec3d  axis      = Vec3d::UnitX();
     if (!belt_calib_rotation_params(angle_rad, axis))
-        return;
+        return true;
 
     auto print_config = &wxGetApp().preset_bundle->prints.get_edited_preset().config;
     // Spiral vase stays enabled where the tests request it: the support wedge
@@ -17990,18 +18227,29 @@ void Plater::_calib_apply_belt_mode()
             continue;
         obj_idxs.emplace_back(i);
 
-        // Manual tree support: only the floating bottom face gets a support
-        // wedge (via the belt-floor extension in TreeSupport::generate()),
-        // leaving the test features untouched. The style is pinned to hybrid
-        // because the default style resolves to organic, which bypasses the
-        // non-organic generator that hosts the belt-floor extension.
+        // The manual tree detector skips a floating calibration base unless
+        // explicitly enforced; in practice it emitted no support at all.
+        // Auto hybrid tree detects it and builds from the tilted belt floor.
+        // This is scoped to generated counter-rotated calibration models;
+        // sectioned/overhang temperature tests do not use this helper.
         obj->config.set_key_value("enable_support", new ConfigOptionBool(true));
-        obj->config.set_key_value("support_type", new ConfigOptionEnum<SupportType>(stTree));
+        obj->config.set_key_value("support_type", new ConfigOptionEnum<SupportType>(stTreeAuto));
+        // Spiral test models cannot share the belt apron/brim layers. Retain
+        // spiral measurement semantics and let the support wedge anchor them.
+        if (print_config->opt_bool("spiral_mode"))
+            obj->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btNoBrim));
         obj->config.set_key_value("support_style", new ConfigOptionEnum<SupportMaterialStyle>(smsTreeHybrid));
         obj->config.set_key_value("support_on_build_plate_only", new ConfigOptionBool(false));
         // With the default base pattern, tree support base areas print as
         // hollow outlines (no infill) — the wedge needs a real pattern.
         obj->config.set_key_value("support_base_pattern", new ConfigOptionEnum<SupportMaterialPattern>(smpRectilinear));
+        // Generated calibration wedges keep their original interface, but a
+        // slightly sparser rectilinear base reduces material while preserving
+        // the tested interface paths and belt contact. Never densify an already
+        // sparser user-selected support base.
+        if (const auto* spacing = print_config->option<ConfigOptionFloat>("support_base_pattern_spacing");
+            spacing && spacing->value < 3.5)
+            obj->config.set_key_value("support_base_pattern_spacing", new ConfigOptionFloat(3.5));
 
         // Counter-rotate exactly the way the rotate gizmo would: rotation on
         // the instance, then a plain drop to the bed. This leaves the object
@@ -18013,12 +18261,79 @@ void Plater::_calib_apply_belt_mode()
         obj->ensure_on_bed();
     }
 
+    // Flow coupons retain their designed geometry and test ratio. On a narrow
+    // belt, the flat-bed asset's three-column arrangement may exceed bed width.
+    // Repack only that flow layout, using actual rotated bounds, before the
+    // generic row-spacing pass. Keep existing layouts that already fit.
+    bool repacked = false;
+    if (repack_flow && obj_idxs.size() > 1) {
+        const auto &printer_cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+        const auto *area = printer_cfg.option<ConfigOptionPoints>("printable_area");
+        if (area == nullptr || area->values.empty())
+            return false;
+        const BoundingBoxf bed = get_extents(area->values);
+        constexpr double margin = 5.;
+        constexpr double gap = 5.;
+        double max_w = 0., max_d = 0., max_h = 0.;
+        bool needs_repack = false;
+        for (const size_t idx : obj_idxs) {
+            const BoundingBoxf3 bb = model().objects[idx]->instance_bounding_box(0);
+            max_w = std::max(max_w, bb.size().x());
+            max_d = std::max(max_d, bb.size().y());
+            max_h = std::max(max_h, bb.size().z());
+            needs_repack = needs_repack || bb.min.x() < bed.min.x() + margin - EPSILON
+                || bb.max.x() > bed.max.x() - margin + EPSILON;
+        }
+        if (needs_repack) {
+            // Validated for rectangular X-tilted belt profiles; do not guess
+            // packing axes or usable space for other configurations.
+            if (std::abs(axis.x()) < 0.999 || angle_rad >= 0. || area->values.size() != 4)
+                return false;
+            unsigned corner_mask = 0;
+            for (const Vec2d &pt : area->values) {
+                const bool lo_x = std::abs(pt.x() - bed.min.x()) < EPSILON;
+                const bool hi_x = std::abs(pt.x() - bed.max.x()) < EPSILON;
+                const bool lo_y = std::abs(pt.y() - bed.min.y()) < EPSILON;
+                const bool hi_y = std::abs(pt.y() - bed.max.y()) < EPSILON;
+                if ((!lo_x && !hi_x) || (!lo_y && !hi_y)) return false;
+                corner_mask |= 1u << (unsigned(hi_x) + 2u * unsigned(hi_y));
+            }
+            if (corner_mask != 15u || max_w <= EPSILON || max_d <= EPSILON)
+                return false;
+            const double columns_f = std::floor((bed.size().x() - 2. * margin + gap) / (max_w + gap));
+            if (columns_f < 1.) return false;
+            const size_t columns = std::min(obj_idxs.size(), size_t(columns_f));
+            const size_t rows = (obj_idxs.size() + columns - 1) / columns;
+            const double wedge_factor = std::abs(std::tan(angle_rad));
+            const double leading_brim = print_config->opt_float("leading_brim_length");
+            const double lead = std::max(30., max_d * wedge_factor + leading_brim + margin);
+            const double pitch = std::max(50., max_d * (1. + wedge_factor) + leading_brim + 7.);
+            const auto *height = printer_cfg.option<ConfigOptionFloat>("printable_height");
+            // Deliberately respect nominal printable length even for an infinite-Y
+            // profile; avoid silently placing the calibration off the shown plate.
+            if (height == nullptr || max_h > height->value + EPSILON ||
+                lead + double(rows - 1) * pitch + max_d + margin > bed.size().y() + EPSILON)
+                return false;
+            for (size_t j = 0; j < obj_idxs.size(); ++j) {
+                ModelObject *obj = model().objects[obj_idxs[j]];
+                ModelInstance *inst = obj->instances.front();
+                const BoundingBoxf3 bb = obj->instance_bounding_box(0);
+                const double x = bed.min.x() + margin + double(j % columns) * (max_w + gap);
+                const double y = bed.min.y() + lead + double(j / columns) * pitch;
+                inst->set_offset(X, inst->get_offset(X) + x - bb.min.x());
+                inst->set_offset(Y, inst->get_offset(Y) + y - bb.min.y());
+                obj->invalidate_bounding_box();
+            }
+            repacked = true;
+        }
+    }
+
     // Each object's support wedge extends upstream of it by roughly its own
     // depth (at 45°), so the tight flat-bed layouts of the multi-part tests
     // leave wedges intersecting the neighbouring parts. Keep the grid rows of
     // the test layouts together and open up the space between rows just
     // enough for the wedge shadow.
-    if (obj_idxs.size() > 1) {
+    if (!repacked && obj_idxs.size() > 1) {
         std::vector<ModelObject*> sorted_objs;
         sorted_objs.reserve(obj_idxs.size());
         for (size_t i : obj_idxs)
@@ -18060,6 +18375,7 @@ void Plater::_calib_apply_belt_mode()
     wxGetApp().get_tab(Preset::TYPE_PRINT)->update_dirty();
     wxGetApp().get_tab(Preset::TYPE_PRINT)->reload_config();
     changed_objects(obj_idxs);
+    return true;
 }
 
 bool Plater::_calib_select_filament(int filament_id)
@@ -18097,7 +18413,7 @@ void Plater::calib_pa(const Calib_Params& params, Ops::Prompts prompts)
         }
     }
     const auto calib_pa_name = _L("Pressure Advance Test");
-    if (new_project(prompts, /*silent=*/false, calib_pa_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_pa_name))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -18123,6 +18439,7 @@ void Plater::calib_pa(const Calib_Params& params, Ops::Prompts prompts)
     }
     _calib_assign_filament(params.filament_id);
     p->background_process.fff_print()->set_calib_params(params);
+    _calib_mark_generated();
 }
 
 void Plater::_calib_pa_pattern(const Calib_Params& params)
@@ -18587,7 +18904,7 @@ void Plater::calib_flowrate(bool is_linear, int pass, InfillPattern pattern, int
     } else
         calib_name = wxString::Format(_L("Flowrate Test - Pass%d"), pass);
 
-    if (new_project(prompts, /*silent=*/false, calib_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_name))
         return;
 
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
@@ -18617,12 +18934,20 @@ void Plater::calib_flowrate(bool is_linear, int pass, InfillPattern pattern, int
     printer_config->set_key_value("resonance_avoidance", new ConfigOptionBool{false});
 
     _calib_assign_filament(filament_id);
-    _calib_apply_belt_mode();
+    if (!_calib_apply_belt_mode(true)) {
+        // The current project was freshly created above, so this only removes
+        // generated calibration coupons, never existing user objects.
+        delete_all_objects_from_model();
+        get_notification_manager()->push_notification(
+            _u8L("The flow calibration coupons and their support spacing do not fit this belt's printable area."));
+        return;
+    }
 
     // Refresh object after scaling
     const std::vector<size_t> object_idx(boost::counting_iterator<size_t>(0), boost::counting_iterator<size_t>(model().objects.size()));
     changed_objects(object_idx);
     p->m_flowrate_calib = true;
+    _calib_mark_generated();
 }
 
 bool Plater::is_flowrate_calib() const { return p->m_flowrate_calib; }
@@ -18637,7 +18962,7 @@ void Plater::calib_temp(const Calib_Params& params, Ops::Prompts prompts) {
     // range's model would print numbers that do not match its temperatures.  Refuse
     // before the current project is replaced.
     if (params.mode == CalibMode::Calib_Temp_Tower && params.test_model >= 1) {
-        const auto &printer_config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+        const auto &printer_config = calibration_preset_bundle()->printers.get_edited_preset().config;
         if (printer_config.has("belt_printer") && printer_config.opt_bool("belt_printer") &&
             ! boost::filesystem::exists(belt_temp_tower_asset(params))) {
             MessageDialog dlg(static_cast<wxWindow *>(wxGetApp().mainframe),
@@ -18651,7 +18976,7 @@ void Plater::calib_temp(const Calib_Params& params, Ops::Prompts prompts) {
     }
 
     const auto calib_temp_name = _L("Nozzle temperature test");
-    if (new_project(prompts, /*silent=*/false, calib_temp_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_temp_name))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -18678,76 +19003,128 @@ void Plater::calib_temp(const Calib_Params& params, Ops::Prompts prompts) {
                 belt_calib_rotation_params(belt_angle_rad, belt_axis);
                 _calib_temp_belt_sectioned(params, std::abs(belt_angle_rad));
                 _calib_assign_filament(params.filament_id);
+                _calib_mark_generated();
                 return;
             }
-            constexpr int    TEMP_STEP = 5;        // matches Temp_Calibration_Dlg
-            // Shared geometry contract with the offline asset generator
-            // (resources/calib/temperature_tower/gen_belt_temp_tower.py): provini are
-            // replicated along the belt (designed Y) at this pitch. The slicing plane
-            // is oblique (belt_slice_rotation_angle), so the per-zone advance in the
-            // layer print_z space the custom-gcode matcher uses is PITCH*cos(theta).
-            constexpr double PITCH_Y = 74.718;     // designed-Y pitch == gen PITCH
-            const double angle = belt_printer_config->has("belt_slice_rotation_angle")
-                ? belt_printer_config->opt_float("belt_slice_rotation_angle") : 45.0;
-            const double zone_topz = PITCH_Y * std::cos(angle * M_PI / 180.0);
-            // The custom-gcode matcher attaches each event to a real sliced layer. The
-            // empty inter-provino gap has NO layers, so an event placed there is silently
-            // dropped. Fire it 70 layers ABOVE provino i's start instead — inside the
-            // provino body, past the gap and the overlap with provino i-1's tail, so the
-            // temperature change attaches and applies cleanly. (layer print_z steps by the
-            // process layer height.)
-            auto belt_print_config = &wxGetApp().preset_bundle->prints.get_edited_preset().config;
-            const double layer_h = belt_print_config->has("layer_height")
-                ? belt_print_config->opt_float("layer_height") : 0.2;
-            const double into_provino = 70.0 * layer_h;
-
-            const int t_start = (int) lround(params.start);
-            const int t_end   = (int) lround(params.end);
-            std::vector<int> temps;
-            const int tstep = (t_start >= t_end) ? -TEMP_STEP : TEMP_STEP;
-            for (int t = t_start; (tstep < 0) ? (t >= t_end) : (t <= t_end); t += tstep)
-                temps.push_back(t);
-            if (temps.empty()) temps.push_back(t_start);
+            // The engraved asset is a row of independent provini. A single
+            // model containing all of them produces internal empty-layer errors
+            // on a belt. Split to real objects and dispatch temperature by name,
+            // exactly as for the Standard sectioned calibration.
+            auto *belt_print_config = &wxGetApp().preset_bundle->prints.get_edited_preset().config;
+            auto *belt_filament_config = &wxGetApp().preset_bundle->filaments.get_edited_preset().config;
+            const int t_start = int(lround(params.start));
+            const int t_end = int(lround(params.end));
+            const auto fail = [&]() {
+                // A fresh calibration-only project was created above. Never
+                // leave a partially prepared, potentially exportable test.
+                delete_all_objects_from_model();
+                get_notification_manager()->push_notification(
+                    _u8L("The engraved belt temperature calibration does not fit the configured belt geometry. Choose a supported, shorter temperature range."));
+            };
+            if (t_start < t_end || (t_start - t_end) % 5 != 0 ||
+                std::abs(params.start - t_start) > EPSILON || std::abs(params.end - t_end) > EPSILON) {
+                fail();
+                return;
+            }
+            const size_t count = size_t((t_start - t_end) / 5 + 1);
+            const auto *axis = belt_printer_config->option<ConfigOptionEnum<BeltRotationAxis>>("belt_slice_rotation");
+            const auto *angle = belt_printer_config->option<ConfigOptionFloat>("belt_slice_rotation_angle");
+            const auto *area = belt_printer_config->option<ConfigOptionPoints>("printable_area");
+            const auto *height = belt_printer_config->option<ConfigOptionFloat>("printable_height");
+            // The engraved unit is specifically designed for positive X 45°.
+            if (axis == nullptr || axis->value != BeltRotationAxis::X || angle == nullptr ||
+                std::abs(angle->value - 45.0) > EPSILON || area == nullptr || area->values.size() != 4 ||
+                height == nullptr) {
+                fail();
+                return;
+            }
+            const BoundingBoxf bed = get_extents(area->values);
+            // Rectangular belt profiles only; a bounding rectangle alone is
+            // not sufficient for a nonrectangular bed.
+            unsigned corner_mask = 0;
+            for (const Vec2d &pt : area->values) {
+                const bool lo_x = std::abs(pt.x() - bed.min.x()) < EPSILON;
+                const bool hi_x = std::abs(pt.x() - bed.max.x()) < EPSILON;
+                const bool lo_y = std::abs(pt.y() - bed.min.y()) < EPSILON;
+                const bool hi_y = std::abs(pt.y() - bed.max.y()) < EPSILON;
+                if ((!lo_x && !hi_x) || (!lo_y && !hi_y)) { fail(); return; }
+                corner_mask |= 1u << (unsigned(hi_x) + 2u * unsigned(hi_y));
+            }
+            if (corner_mask != 15u) { fail(); return; }
 
             const std::string asset = belt_temp_tower_asset(params);
-            if (!boost::filesystem::exists(asset))   // refused above, before new_project()
-                return;
-            if (!add_model(false, asset) || model().objects.empty())
-                return;
+            if (!boost::filesystem::exists(asset) || !add_model(false, asset) ||
+                model().objects.size() != 1) { fail(); return; }
+            if (count > 1 && split_object(0, Ops::Prompts::Skip, false) != SplitResult::Split) {
+                fail(); return;
+            }
+            if (model().objects.size() != count) { fail(); return; }
 
-            // Place keel-first asset at the belt entry (designed Y = 0) so Z_gcode
-            // starts at 0, centered laterally on the bed, resting on the conveyor.
-            ModelObject* obj = model().objects[0];
-            obj->ensure_on_bed();
-            BoundingBoxf3 obb = obj->bounding_box_exact();
-            auto bed_shape = belt_printer_config->option<ConfigOptionPoints>("printable_area")->values;
-            BoundingBoxf bed_ext = get_extents(bed_shape);
-            obj->translate_instances(Vec3d(bed_ext.center().x() - obb.center().x(), -obb.min.y(), 0.0));
+            std::vector<ModelObject*> sections = model().objects;
+            std::sort(sections.begin(), sections.end(), [](const ModelObject *a, const ModelObject *b) {
+                return a->bounding_box_exact().min.y() < b->bounding_box_exact().min.y();
+            });
 
-            auto belt_filament_config = &wxGetApp().preset_bundle->filaments.get_edited_preset().config;
-            belt_filament_config->set_key_value("nozzle_temperature_initial_layer", new ConfigOptionInts(1, temps.front()));
-            belt_filament_config->set_key_value("nozzle_temperature", new ConfigOptionInts(1, temps.front()));
-            obj->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btNoBrim));
-            obj->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
-            obj->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
-            belt_printer_config->set_key_value("resonance_avoidance", new ConfigOptionBool{false});
-
-            const int plate_idx = get_partplate_list().get_curr_plate_index();
-            model().curr_plate_index = plate_idx;
-            CustomGCode::Info &cg_info = model().plates_custom_gcodes[plate_idx];
-            cg_info.mode = CustomGCode::Mode::SingleExtruder;
-            cg_info.gcodes.clear();
-            for (size_t i = 1; i < temps.size(); ++i) {
-                const double pz = double(i) * zone_topz + into_provino;   // 70 layers into provino i
-                cg_info.gcodes.push_back(CustomGCode::Item{
-                    pz, CustomGCode::Custom, 1, "",
-                    "M104 S" + std::to_string(temps[i]) + " ; belt temp zone " + std::to_string(temps[i]) });
+            // Compute actual transformed mesh extents, not the projected
+            // bounding-box corners. Space apart the entire material interval
+            // including a 5mm apron and additional 2mm clearance in slice Z.
+            const double radians = Geometry::deg2rad(angle->value);
+            const double slope = std::sin(radians);
+            Transform3d rotation = Transform3d::Identity();
+            rotation.linear() = Eigen::AngleAxisd(radians, Vec3d::UnitX()).toRotationMatrix();
+            constexpr double margin = 5.;
+            constexpr double brim = 5.;
+            const double projected_gap = brim * slope + 2.;
+            double cursor = bed.min.y() + 20.;
+            double previous_top = -std::numeric_limits<double>::infinity();
+            struct Placement { ModelObject *object; double dx; double dy; };
+            std::vector<Placement> placements;
+            for (ModelObject *section : sections) {
+                if (section->instances.size() != 1) { fail(); return; }
+                section->ensure_on_bed();
+                const BoundingBoxf3 bb = section->bounding_box_exact();
+                const BoundingBoxf3 projected = section->mesh().transformed_bounding_box(rotation);
+                const double dx = bed.center().x() - bb.center().x();
+                const double dy = std::max(cursor - bb.min.y(),
+                    (previous_top + projected_gap - projected.min.z()) / slope);
+                if (bb.size().x() + 2. * (margin + brim) > bed.size().x() ||
+                    bb.max.z() > height->value + EPSILON ||
+                    bb.max.y() + dy + margin + brim > bed.max.y() + EPSILON) {
+                    fail(); return;
+                }
+                placements.push_back({section, dx, dy});
+                previous_top = projected.max.z() + dy * slope;
+                cursor = bb.max.y() + dy + 25.; // retain the designed surface gap
             }
 
+            for (size_t i = 0; i < placements.size(); ++i) {
+                auto &p = placements[i];
+                p.object->translate_instances(Vec3d(p.dx, p.dy, 0.));
+                p.object->invalidate_bounding_box();
+                p.object->name = "temp_" + std::to_string(t_start - int(i) * 5);
+                p.object->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterOnly));
+                p.object->config.set_key_value("brim_width", new ConfigOptionFloat(brim));
+                p.object->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
+                p.object->config.set_key_value("enable_support", new ConfigOptionBool(false));
+                p.object->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
+                p.object->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
+            }
+
+            belt_filament_config->set_key_value("nozzle_temperature_initial_layer", new ConfigOptionInts(1, t_start));
+            belt_filament_config->set_key_value("nozzle_temperature", new ConfigOptionInts(1, t_start));
+            belt_printer_config->set_key_value("resonance_avoidance", new ConfigOptionBool{false});
+            belt_print_config->set_key_value("leading_brim_length", new ConfigOptionFloat(0.));
+            belt_print_config->set_key_value("skirt_loops", new ConfigOptionInt(0));
             _calib_assign_filament(params.filament_id);
-            changed_objects({ 0 });
+            const std::vector<size_t> ids(boost::counting_iterator<size_t>(0),
+                                          boost::counting_iterator<size_t>(model().objects.size()));
+            changed_objects(ids);
+            wxGetApp().get_tab(Preset::TYPE_PRINT)->update_dirty();
+            wxGetApp().get_tab(Preset::TYPE_PRINT)->reload_config();
             wxGetApp().get_tab(Preset::TYPE_FILAMENT)->update_dirty();
             wxGetApp().get_tab(Preset::TYPE_FILAMENT)->reload_config();
+            p->background_process.fff_print()->set_calib_params(params);
+            _calib_mark_generated();
             return;
         }
     }
@@ -18824,6 +19201,7 @@ void Plater::calib_temp(const Calib_Params& params, Ops::Prompts prompts) {
 
     _calib_assign_filament(params.filament_id);
     p->background_process.fff_print()->set_calib_params(params);
+    _calib_mark_generated();
 }
 
 // ORCA-Belt: sectioned temperature test. Each temperature gets its own block
@@ -18930,7 +19308,7 @@ void Plater::_calib_temp_belt_sectioned(const Calib_Params& params, double belt_
 void Plater::calib_max_vol_speed(const Calib_Params& params, Ops::Prompts prompts)
 {
     const auto calib_vol_speed_name = _L("Max volumetric speed test");
-    if (new_project(prompts, /*silent=*/false, calib_vol_speed_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_vol_speed_name))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -18975,6 +19353,12 @@ void Plater::calib_max_vol_speed(const Calib_Params& params, Ops::Prompts prompt
     obj_cfg.set_key_value("bottom_shell_layers", new ConfigOptionInt(0));
     obj_cfg.set_key_value("sparse_infill_density", new ConfigOptionPercent(0));
     obj_cfg.set_key_value("outer_wall_line_width", new ConfigOptionFloatOrPercent(line_width, false));
+    // The max-flow tower intentionally uses a thick nozzle-dependent layer.
+    // Even unused roles undergo width validation; inherited fine-process widths
+    // can be thinner than this layer. Auto-size those roles only on the test
+    // object, retaining its explicit calibrated outer width.
+    for (const char* key : {"line_width", "inner_wall_line_width", "top_surface_line_width", "sparse_infill_line_width", "internal_solid_infill_line_width", "support_line_width"})
+        obj_cfg.set_key_value(key, new ConfigOptionFloatOrPercent(0., false));
     obj_cfg.set_key_value("layer_height", new ConfigOptionFloat(layer_height));
     obj_cfg.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterAndInner));
     obj_cfg.set_key_value("brim_width", new ConfigOptionFloat(5.0));
@@ -19011,12 +19395,13 @@ void Plater::calib_max_vol_speed(const Calib_Params& params, Ops::Prompts prompt
     new_params.step  = params.step / mm3_per_mm;
 
     p->background_process.fff_print()->set_calib_params(new_params);
+    _calib_mark_generated();
 }
 
 void Plater::calib_retraction(const Calib_Params& params, Ops::Prompts prompts)
 {
     const auto calib_retraction_name = _L("Retraction");
-    if (new_project(prompts, /*silent=*/false, calib_retraction_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_retraction_name))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -19079,12 +19464,13 @@ void Plater::calib_retraction(const Calib_Params& params, Ops::Prompts prompts)
     _calib_assign_filament(params.filament_id);
     _calib_apply_belt_mode();
     p->background_process.fff_print()->set_calib_params(params);
+    _calib_mark_generated();
 }
 
 void Plater::calib_VFA(const Calib_Params& params, Ops::Prompts prompts)
 {
     const auto calib_vfa_name = _L("VFA test");
-    if (new_project(prompts, /*silent=*/false, calib_vfa_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_vfa_name))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -19132,6 +19518,8 @@ void Plater::calib_VFA(const Calib_Params& params, Ops::Prompts prompts)
     }
 
     model().objects[0]->ensure_on_bed();
+    if (!belt_calib_fit_single_tower(*this))
+        return;
 
     printer_config->set_key_value("resonance_avoidance", new ConfigOptionBool{false});
     filament_config->set_key_value("slow_down_layer_time", new ConfigOptionFloats { 0.0 });
@@ -19167,12 +19555,20 @@ void Plater::calib_VFA(const Calib_Params& params, Ops::Prompts prompts)
     Calib_Params calib_params = params;
     calib_params.vfa_layer_height = params.nozzle_based_resize ? layer_height : 0.0;
     p->background_process.fff_print()->set_calib_params(calib_params);
+    _calib_mark_generated();
 }
 
 void Plater::calib_input_shaping_freq(const Calib_Params& params, Ops::Prompts prompts)
 {
+    if (const auto* context = calibration_preset_bundle()) {
+        if (const wxString unavailable = mpw_input_shaping_unavailable(context->printers.get_edited_preset().config); !unavailable.empty()) {
+            MessageDialog dlg(this, unavailable, _L("Input shaping calibration"), wxICON_WARNING | wxOK);
+            dlg.ShowModal();
+            return;
+        }
+    }
     const auto calib_input_shaping_name = _L("Input shaping Frequency test");
-    if (new_project(prompts, /*silent=*/false, calib_input_shaping_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_input_shaping_name))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -19184,6 +19580,8 @@ void Plater::calib_input_shaping_freq(const Calib_Params& params, Ops::Prompts p
         return;
     if (params.test_model < 1)
         belt_calib_flip_ringing_tower(model());
+    if (!belt_calib_fit_single_tower(*this))
+        return;
     auto print_config = &wxGetApp().preset_bundle->prints.get_edited_preset().config;
     auto filament_config = &wxGetApp().preset_bundle->filaments.get_edited_preset().config;
     auto printer_config  = &wxGetApp().preset_bundle->printers.get_edited_preset().config;
@@ -19239,12 +19637,20 @@ void Plater::calib_input_shaping_freq(const Calib_Params& params, Ops::Prompts p
     _calib_assign_filament(params.filament_id);
     _calib_apply_belt_mode();
     p->background_process.fff_print()->set_calib_params(params);
+    _calib_mark_generated();
 }
 
 void Plater::calib_input_shaping_damp(const Calib_Params& params, Ops::Prompts prompts)
 {
+    if (const auto* context = calibration_preset_bundle()) {
+        if (const wxString unavailable = mpw_input_shaping_unavailable(context->printers.get_edited_preset().config); !unavailable.empty()) {
+            MessageDialog dlg(this, unavailable, _L("Input shaping calibration"), wxICON_WARNING | wxOK);
+            dlg.ShowModal();
+            return;
+        }
+    }
     const auto calib_input_shaping_name = _L("Input shaping Damping test");
-    if (new_project(prompts, /*silent=*/false, calib_input_shaping_name) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, calib_input_shaping_name))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -19256,6 +19662,8 @@ void Plater::calib_input_shaping_damp(const Calib_Params& params, Ops::Prompts p
         return;
     if (params.test_model < 1)
         belt_calib_flip_ringing_tower(model());
+    if (!belt_calib_fit_single_tower(*this))
+        return;
     auto print_config = &wxGetApp().preset_bundle->prints.get_edited_preset().config;
     auto filament_config = &wxGetApp().preset_bundle->filaments.get_edited_preset().config;
     auto printer_config  = &wxGetApp().preset_bundle->printers.get_edited_preset().config;
@@ -19310,12 +19718,13 @@ void Plater::calib_input_shaping_damp(const Calib_Params& params, Ops::Prompts p
     _calib_assign_filament(params.filament_id);
     _calib_apply_belt_mode();
     p->background_process.fff_print()->set_calib_params(params);
+    _calib_mark_generated();
 }
 
 void Plater::Calib_Cornering(const Calib_Params& params, Ops::Prompts prompts)
 {
     const auto Calib_Cornering = _L("Cornering test");
-    if (new_project(prompts, /*silent=*/false, Calib_Cornering) == wxID_CANCEL)
+    if (!_calib_new_project(prompts, Calib_Cornering))
         return;
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (!_calib_select_filament(params.filament_id))
@@ -19330,6 +19739,8 @@ void Plater::Calib_Cornering(const Calib_Params& params, Ops::Prompts prompts)
         return;
     if (params.test_model == 0)
         belt_calib_flip_ringing_tower(model());
+    if (!belt_calib_fit_single_tower(*this))
+        return;
     auto print_config = &wxGetApp().preset_bundle->prints.get_edited_preset().config;
     auto filament_config = &wxGetApp().preset_bundle->filaments.get_edited_preset().config;
     auto printer_config  = &wxGetApp().preset_bundle->printers.get_edited_preset().config;
@@ -19382,6 +19793,7 @@ void Plater::Calib_Cornering(const Calib_Params& params, Ops::Prompts prompts)
     _calib_assign_filament(params.filament_id);
     _calib_apply_belt_mode();
     p->background_process.fff_print()->set_calib_params(params);
+    _calib_mark_generated();
 }
 
 BuildVolume_Type Plater::get_build_volume_type() const { return p->bed.get_build_volume_type(); }
@@ -20604,7 +21016,16 @@ int GUI::Plater::close_with_confirm(std::function<bool(bool)> second_check, std:
         else
             steps();
     };
-    if (up_to_date(false, false)) {
+    // Generated and never saved calibration geometry is not itself a reason
+    // to open Save Project. Do not silence the independent preset prompt, and
+    // fail closed on any subsequent revision/config/undo/non-undo change.
+    const auto& draft = p->calibration_draft_baseline;
+    const bool untouched_calibration = draft && get_project_filename().IsEmpty() &&
+        draft->revision == p->project_revision &&
+        !p->undo_redo_stack_main().has_real_change_from(draft->snapshot_time) &&
+        !Slic3r::has_other_changes(false) &&
+        draft->config == wxGetApp().preset_bundle->full_config(false);
+    if (up_to_date(false, false) || untouched_calibration) {
         if (second_check && !second_check(false)) return wxID_CANCEL;
         close([this]() { model().set_backup_path(""); });
         return wxID_NO;
@@ -23038,8 +23459,13 @@ void Plater::on_filaments_delete(size_t num_filaments, size_t filament_id, int r
 
 std::vector<Slic3r::ColorRGBA> Plater::get_extruders_colors()
 {
+    return get_plate_extruders_colors(-1);
+}
+
+std::vector<Slic3r::ColorRGBA> Plater::get_plate_extruders_colors(int plate_idx) const
+{
     unsigned char                     rgba_color[4] = {};
-    std::vector<std::string>          colors        = get_extruder_colors_from_plater_config();
+    std::vector<std::string>          colors        = get_plate_filament_colors(plate_idx);
     std::vector<Slic3r::ColorRGBA> colors_out(colors.size());
     for (const std::string &color : colors) {
         Slic3r::GUI::BitmapCache::parse_color4(color, rgba_color);
@@ -23391,8 +23817,26 @@ void Plater::on_activate()
 }
 
 // Get vector of extruder colors considering filament color, if extruder color is undefined.
+std::vector<std::string> Plater::get_plate_filament_colors(int plate_idx) const
+{
+    auto &plates = p->partplate_list;
+    if (plate_idx >= 0 && plate_idx < plates.get_plate_count()) {
+        const auto &profile = plates.get_plate(plate_idx)->printer_profile();
+        if (profile.assigned())
+            if (const auto *colours = profile.config.option<ConfigOptionStrings>("filament_colour"); colours != nullptr && !colours->values.empty())
+                return colours->values;
+    }
+    return get_extruder_colors_from_plater_config();
+}
+
 std::vector<std::string> Plater::get_extruder_colors_from_plater_config(const GCodeProcessorResult* const result) const
 {
+    if (result != nullptr && !wxGetApp().is_gcode_viewer()) {
+        auto &plates = p->partplate_list;
+        for (int index = 0; index < plates.get_plate_count(); ++index)
+            if (plates.get_plate(index)->get_slice_result() == result)
+                return get_plate_filament_colors(index);
+    }
     if (wxGetApp().is_gcode_viewer() && result != nullptr)
         return result->extruder_colors;
     else {
@@ -24978,6 +25422,109 @@ void Plater::set_plate_process_option(const std::string& key, const ConfigOption
     update();
 }
 
+bool Plater::save_plate_process_preset(int mode)
+{
+    auto* plate = selected_print_plate(this);
+    if (!plate || !plate->printer_profile().assigned() || is_loading_project())
+        return false;
+    if (p->background_process.is_export_scheduled() || !get_ui_job_worker().is_idle()) {
+        show_error(this, _L("Finish the current operation before saving the process preset."));
+        return false;
+    }
+
+    auto& bundle = *wxGetApp().preset_bundle;
+    auto& presets = bundle.prints;
+    const auto plate_id = plate->id();
+    auto profile = plate->printer_profile();
+    const auto previous_name = profile.config.opt_string("print_settings_id");
+    const auto* base = presets.find_preset(previous_name, false, true);
+    if (!base || base->name != previous_name) {
+        show_error(this, _L("The selected plate's original process preset is not installed. Restore it before saving a process preset."));
+        return false;
+    }
+
+    // Start with the real library preset, not the global edited copy or the full
+    // machine/filament config. Preserve inheritance, compatibility and local scripts.
+    // PartPlate::config() contains plate-local overrides and must not enter a reusable preset.
+    Preset source = *base;
+    for (const auto& key : Preset::print_options()) {
+        if (key == "inherits" || key == "compatible_printers" ||
+            key == "compatible_printers_condition" || key == "post_process" || key == "plugins")
+            continue;
+        if (const auto* value = profile.config.option(key))
+            source.config.set_key_value(key, value->clone());
+    }
+    source.config.update_plugin_manifest();
+    if (!confirm_save_with_unresolved_plugins(this, source.config, SaveSubject::Preset))
+        return false;
+
+    // The native dialog retains its user/project choice, validation and system-preset protection.
+    SavePresetDialog dlg(this, Preset::TYPE_PRINT, mode, "", &source);
+    if (dlg.ShowModal() != wxID_OK)
+        return false;
+    const auto name = dlg.get_name();
+    const bool detach = dlg.get_detach_value(Preset::TYPE_PRINT);
+    const bool save_to_project = dlg.get_save_to_project_selection(Preset::TYPE_PRINT);
+
+    auto* existing = presets.find_preset(name, false, true);
+    if (name.empty() || (existing && (existing->name != name || !existing->can_overwrite())))
+        return false;
+    if (existing && name != previous_name) {
+        show_error(this, _L("Choose a new preset name or save over the selected plate's own user preset."));
+        return false;
+    }
+
+    // Dialogs can run queued UI events. Revalidate the captured context before writing.
+    plate = selected_print_plate(this);
+    if (!plate || plate->id() != plate_id || !plate->printer_profile().assigned() ||
+        plate->printer_profile().config != profile.config || is_loading_project() ||
+        p->background_process.is_export_scheduled() || !get_ui_job_worker().is_idle()) {
+        show_error(this, _L("The selected plate changed while saving. Select the plate and try again."));
+        return false;
+    }
+    if (name == presets.get_selected_preset_name() &&
+        (presets.current_is_dirty() || presets.saved_is_dirty())) {
+        show_error(this, _L("The global process preset has unsaved changes. Save the plate process under a different name or resolve the global changes first."));
+        return false;
+    }
+    existing = presets.find_preset(name, false, true);
+    if (existing && (existing->name != name || !existing->can_overwrite() || name != previous_name))
+        return false;
+    const bool existed = existing != nullptr;
+    profile.config.opt_string("print_settings_id", true) = name;
+    if (!profile.valid())
+        return false;
+
+    try {
+        if (!presets.save_current_preset(name, detach, save_to_project, &source, false)) {
+            show_error(this, _L("Could not write the process preset. The selected plate has not been changed."));
+            return false;
+        }
+        auto* saved = presets.find_preset(name, false, true);
+        if (!saved || saved->name != name)
+            return false;
+        saved->sync_info = existed ? "update" : "create";
+        if (!existed && wxGetApp().is_user_login())
+            saved->user_id = wxGetApp().getAgent()->get_user_id();
+        saved->save_info();
+        bundle.update_compatible(PresetSelectCompatibleType::Never);
+    } catch (const std::exception& error) {
+        show_error(this, from_u8(error.what()));
+        return false;
+    }
+
+    // Rebind only the selected plate's snapshot. Do not reselect the global preset,
+    // replace the other plates' process snapshots or erase their local overrides.
+    p->background_process.stop();
+    p->m_slice_all = false;
+    take_snapshot(_u8L("Save plate process preset"));
+    plate->set_printer_profile(std::move(profile), false);
+    set_plater_dirty(true);
+    update();
+    p->sidebar->refresh_plate_presets(true);
+    return true;
+}
+
 void Plater::update_plates_using_printer_preset(const std::string& previous_name, const std::string& saved_name)
 {
     auto& bundle = *wxGetApp().preset_bundle;
@@ -25065,6 +25612,45 @@ void Plater::set_plate_physical_printer(const std::string& device_id)
     set_plater_dirty(true);
 }
 
+void Plater::set_selected_plate_printer_preset(const std::string& name)
+{
+    auto* plate = selected_print_plate(this);
+    if (!plate || !plate->printer_profile().assigned())
+        return;
+    if (p->background_process.running() || p->background_process.is_export_scheduled() || !get_ui_job_worker().is_idle()) {
+        show_error(this, _L("Wait for the current operation to finish before changing plate presets."));
+        return;
+    }
+    auto& bundle = *wxGetApp().preset_bundle;
+    const auto* preset = bundle.printers.find_preset(name, false, true);
+    if (!preset || preset->name != name || preset->printer_technology() != ptFFF)
+        return;
+    const auto& current = plate->printer_profile();
+    if (current.config.opt_string("printer_settings_id") == name ||
+        current.config.opt_string("printer_model") != preset->config.opt_string("printer_model"))
+        return;
+    PlatePrinterProfile profile;
+    try {
+        profile = change_plate_machine(bundle, current, name);
+        if (!profile.valid()) {
+            show_error(this, _L("The selected printer profile does not contain a complete FFF configuration."));
+            return;
+        }
+    } catch (const std::exception& error) {
+        show_error(this, from_u8(error.what()));
+        return;
+    }
+    take_snapshot(_u8L("Change selected plate nozzle preset"));
+    p->partplate_list.reload_all_objects();
+    plate->set_printer_profile(std::move(profile));
+    plate->invalidate_exclusion_volume_preview();
+    p->partplate_list.refresh_printer_profile_layout(true);
+    set_plater_dirty(true);
+    mark_plate_toolbar_image_dirty();
+    update();
+    p->sidebar->refresh_plate_presets(true);
+}
+
 void Plater::set_plate_preset(Preset::Type type, const std::string& name, size_t slot)
 {
     auto* plate = selected_print_plate(this);
@@ -25076,11 +25662,11 @@ void Plater::set_plate_preset(Preset::Type type, const std::string& name, size_t
     }
 
     PlatePrinterProfile profile = plate->printer_profile();
-    const auto& bundle = *wxGetApp().preset_bundle;
+    auto& bundle = *wxGetApp().preset_bundle;
     const bool is_printer = type == Preset::TYPE_PRINTER;
     const bool is_process = type == Preset::TYPE_PRINT;
-    const auto& installed = is_printer ? bundle.printers : is_process ? bundle.prints : bundle.filaments;
-    const auto* preset = installed.find_preset(name, false);
+    auto& installed = is_printer ? bundle.printers : is_process ? bundle.prints : bundle.filaments;
+    const auto* preset = installed.find_preset(name, false, true);
     if (!preset || preset->name != name || (is_printer && preset->printer_technology() != ptFFF))
         return;
 
@@ -25115,21 +25701,27 @@ void Plater::set_plate_preset(Preset::Type type, const std::string& name, size_t
         p->partplate_list.refresh_printer_profile_layout(true);
     } else {
         try {
-            PresetBundle staged(bundle);
-            staged.load_config_model("Plate settings.3mf", profile.config);
-            const auto& choices = is_process ? staged.prints : staged.filaments;
-            const auto* candidate = choices.find_preset(name, false);
-            if (!candidate || candidate->name != name)
-                return;
-            const auto candidate_context = choices.get_preset_with_vendor_profile(*candidate);
-            const auto printer_context = staged.printers.get_edited_preset_with_vendor_profile();
-            if (!is_compatible_with_printer(candidate_context, printer_context) ||
-                (!is_process && !is_compatible_with_print(candidate_context,
-                    staged.prints.get_edited_preset_with_vendor_profile(), printer_context))) {
-                show_error(this, _L("This preset is incompatible with the selected plate's printer or process."));
+            const auto config = plate->build_print_config(bundle);
+            const Preset printer = plate_compatibility_preset(bundle.printers, config);
+            const Preset process = plate_compatibility_preset(bundle.prints, config);
+            const auto printer_context = bundle.printers.get_preset_with_vendor_profile(printer);
+            const auto candidate_context = installed.get_preset_with_vendor_profile(*preset);
+            const bool printer_ok = is_compatible_with_printer(candidate_context, printer_context);
+            if (!printer_ok || (!is_process && !is_compatible_with_print(candidate_context,
+                    bundle.prints.get_preset_with_vendor_profile(process), printer_context))) {
+                BOOST_LOG_TRIVIAL(warning) << "Plate " << plate->get_index() + 1 << " rejected preset '" << name
+                    << "' for printer '" << printer.name << "' (parent '" << printer.inherits()
+                    << "'), process '" << process.name << "', failed " << (printer_ok ? "process" : "printer") << " check";
+                show_error(this, printer_ok ?
+                    wxString::Format(_L("Preset '%s' is incompatible with process '%s' on printer '%s'."),
+                                     from_u8(name), from_u8(process.name), from_u8(printer.name)) :
+                    wxString::Format(_L("Preset '%s' is incompatible with printer '%s'."),
+                                     from_u8(name), from_u8(printer.name)));
                 return;
             }
 
+            PresetBundle staged(bundle);
+            staged.load_config_model("Plate settings.3mf", profile.config);
             if (is_process) {
                 staged.prints.select_preset_by_name(name, true);
                 profile.config.apply_only(staged.full_config(false), Preset::print_options(), true);

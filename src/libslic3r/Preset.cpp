@@ -83,6 +83,7 @@
 #include "Utils.hpp"
 #include "InstanceLock.hpp"
 #include "nlohmann/json.hpp"
+#include "MPWFilamentCompatibility.hpp"
 
 #include <sstream>
 #include "PlaceholderParser.hpp"
@@ -937,8 +938,44 @@ bool is_compatible_with_parent_printer(const PresetWithVendorProfile& preset, co
                compatible_printers->values.end();
 }
 
+// Optional MPW installation-local profile family rules. The file is loaded
+// once at process startup/use. No preset files or project values are mutated.
+// An absent rule file has no effect on unmodified Orca / previous MPW launches.
+static const MPW::FilamentPrinterScope& mpw_filament_printer_scope()
+{
+    static const MPW::FilamentPrinterScope scope = [] {
+        const char* path = std::getenv("MPW_FILAMENT_PRINTER_SCOPE");
+        if (!path || !*path)
+            return MPW::FilamentPrinterScope{};
+        try {
+            boost::nowide::ifstream in(path);
+            if (!in)
+                throw std::runtime_error("cannot open compatibility scope file");
+            nlohmann::json config;
+            in >> config;
+            auto parsed = MPW::parse_filament_printer_scope(config);
+            BOOST_LOG_TRIVIAL(info) << "MPW: loaded " << parsed.size() << " filament printer scope rules";
+            return parsed;
+        } catch (const std::exception& err) {
+            BOOST_LOG_TRIVIAL(error) << "MPW: ignoring invalid filament printer scope: " << err.what();
+            return MPW::FilamentPrinterScope{};
+        }
+    }();
+    return scope;
+}
+
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer, const DynamicPrintConfig *extra_config)
 {
+    // Use a single supplementary compatibility rule everywhere native
+    // compatibility is evaluated: assigned plate selectors and validation,
+    // unassigned/global selectors, and the automatic printer change path.
+    // Never widen existing native restrictions or apply local rules to
+    // immutable system/default presets.
+    if (preset.preset.type == Preset::TYPE_FILAMENT && !preset.preset.is_system && !preset.preset.is_default &&
+        !MPW::filament_printer_scope_allows(mpw_filament_printer_scope(), preset.preset.name,
+                                           active_printer.preset.name, active_printer.preset.inherits()))
+        return false;
+
     // Orca: we allow cross vendor compatibility
 	// if (preset.vendor != nullptr && preset.vendor != active_printer.vendor)
 	// 	// The current profile has a vendor assigned and it is different from the active print's vendor.
@@ -3468,9 +3505,12 @@ std::map<std::string, std::vector<Preset const *>> PresetCollection::get_filamen
 }
 
 //BBS: add project embedded preset logic
-void PresetCollection::save_current_preset(const std::string &new_name, bool detach, bool save_to_project, Preset* _curr_preset)
+bool PresetCollection::save_current_preset(const std::string &new_name, bool detach, bool save_to_project, Preset* _curr_preset, bool select_saved)
 {
     Preset curr_preset = _curr_preset ? *_curr_preset : m_edited_preset;
+    const std::string previous_selection = select_saved ? std::string() : this->get_selected_preset_name();
+    const bool preserve_edits = !select_saved && !previous_selection.empty() &&
+        (this->current_is_dirty() || this->saved_is_dirty());
     //BBS: add lock logic for sync preset in background
     std::string final_inherits;
     lock();
@@ -3482,10 +3522,19 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
     // replacement is made from those settings like a new preset, with its own parent and file, and takes over the
     // replaced preset's cloud profile, so the sync updates that profile instead of other devices losing the preset.
     std::optional<Preset> replaced;
+    // Plate saves may overwrite their own user preset or create a new one. Do not
+    // remove a different profile's files while the global selection is independent.
+    if (!select_saved && preset_existed && curr_preset.name != new_name) {
+        unlock();
+        return false;
+    }
+    std::optional<Preset> previous_target;
+    if (!select_saved && preset_existed)
+        previous_target = *it;
     if (preset_existed && curr_preset.name != new_name) {
         if (!it->can_overwrite()) {
             unlock();
-            return;
+            return false;
         }
         replaced = *it;
         set_printer_hold_alias(it->alias, *it, true);
@@ -3500,7 +3549,7 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
             // Cannot overwrite the default preset.
             //BBS: add lock logic for sync preset in background
             unlock();
-            return;
+            return false;
         }
         // Overwriting an existing preset.
         preset.config = std::move(curr_preset.config);
@@ -3527,7 +3576,7 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
         final_inherits = preset.inherits();
         unlock();
         // TODO: apply change from custom root to devided presets.
-        if (preset.inherits().empty()) {
+        if (select_saved && preset.inherits().empty()) {
             for (auto &preset2 : m_presets)
                 if (preset2.inherits() == preset.name)
                     preset2.reload(preset);
@@ -3589,26 +3638,59 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
     // The replacement keeps the cloud profile, so the replaced preset's files go without leaving a delete pending.
     if (replaced)
         replaced->remove_files(true /* cloud_already_deleted */);
-    // 2) Activate the saved preset.
-    this->select_preset_by_name(new_name, true);
-    // 2) Store the active preset to disk.
-    //BBS: only save difference for user preset
+    // MPW may save a plate's process without selecting it in the global collection.
+    // Insertion/replacement can shift the selected index even when the selection is unchanged.
+    if (select_saved) {
+        this->select_preset_by_name(new_name, true);
+    } else if (!previous_selection.empty()) {
+        const auto selected = this->find_preset_internal(previous_selection);
+        assert(selected != m_presets.end() && selected->name == previous_selection);
+        m_idx_selected = selected - m_presets.begin();
+    }
+    Preset* saved = select_saved ? &this->get_selected_preset() : this->find_preset(new_name, false, true);
+    if (!saved || saved->name != new_name)
+        return false;
+
+    // Store the saved preset to disk, not the unrelated globally edited preset.
     Preset* parent_preset = nullptr;
     if (!final_inherits.empty()) {
         parent_preset = this->find_preset2(final_inherits, true);
         if (parent_preset) {
-            // Orca: take the saved diff against the resolved parent (renamed / library-matched).
-            Preset::normalize_inherits(this->get_selected_preset().config, parent_preset);
-            if (this->get_selected_preset().base_id.empty()) {
-                this->get_selected_preset().base_id = parent_preset->setting_id;
+            Preset::normalize_inherits(saved->config, parent_preset);
+            if (saved->base_id.empty()) {
+                saved->base_id = parent_preset->setting_id;
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " base_id: " << parent_preset->setting_id;
             }
         }
     }
-    if (parent_preset)
-        this->get_selected_preset().save(&(parent_preset->config));
-    else
-        this->get_selected_preset().save(nullptr);
+    const bool written = saved->save(parent_preset ? &parent_preset->config : nullptr);
+    if (!written && !select_saved) {
+        // The JSON writer is atomic: a failed write must not relabel the plate
+        // or leave a new/overwritten preset in the in-memory catalog.
+        lock();
+        const auto failed = this->find_preset_internal(new_name);
+        if (failed != m_presets.end() && failed->name == new_name) {
+            if (previous_target)
+                *failed = *previous_target;
+            else
+                m_presets.erase(failed);
+        }
+        if (!previous_selection.empty()) {
+            const auto selected = this->find_preset_internal(previous_selection);
+            m_idx_selected = selected - m_presets.begin();
+        }
+        unlock();
+        return false;
+    }
+    if (!select_saved && preset_existed && saved->inherits().empty())
+        for (auto &child : m_presets)
+            if (child.inherits() == saved->name)
+                child.reload(*saved);
+
+    if (!select_saved && previous_selection == new_name && !preserve_edits)
+        this->select_preset_by_name(new_name, true);
+    else if (!select_saved && !previous_selection.empty())
+        this->update_dirty();
 
     {
         LifecycleEventContext ctx;
@@ -3617,6 +3699,7 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
         ctx.code = LifecycleEvtCode::Ok;
         fire_lifecycle_event(LifecycleEvent::PresetSaved, ctx);
     }
+    return written;
 }
 
 // A detached standalone preset for the Full Publish receiver: create a user preset holding

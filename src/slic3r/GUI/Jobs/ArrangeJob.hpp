@@ -9,7 +9,7 @@
 #include <vector>
 #include "libslic3r/PrintConfig.hpp"
 
-#include "Job.hpp"
+#include "slic3r/GUI/Jobs/Job.hpp"
 #include "libslic3r/Arrange.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/IMEXArrange.hpp"
@@ -59,6 +59,19 @@ class ArrangeJob : public Job
     arrangement::ArrangeParams params;
     DynamicPrintConfig m_plate_config;
     bool m_mixed_printers = false;
+    // In mixed workspaces Arrange All is a batch of independent local beds.
+    // Retain results until finalize: one Undo, no cross-printer migration,
+    // and cancellation cannot commit a partly processed batch.
+    bool m_mixed_batch = false;
+    struct PlateArrangement {
+        int plate_index;
+        ArrangePolygons polygons;
+    };
+    std::vector<PlateArrangement> m_batch_results;
+    std::vector<int> m_batch_failed;
+    void prepare_for_plate(int plate_index);
+    void process_prepared(Ctl &ctl);
+    void finalize_mixed_batch(bool canceled, std::exception_ptr &eptr);
     int current_plate_index = 0;
     Polygon bed_poly;
     Plater *m_plater;
@@ -76,7 +89,7 @@ class ArrangeJob : public Job
     void prepare_all();
 
     //BBS:prepare the items from current selected partplate
-    void prepare_partplate();
+    void prepare_partplate(int plate_index);
     void prepare_wipe_tower();
     void prepare_belt_regions(int num_plates);
     void prepare_imex_zones();
