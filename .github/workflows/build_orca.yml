@@ -90,9 +90,11 @@ jobs:
       # through actions/cache with one path string, since the cache service
       # only matches entries saved under the identical path and the action
       # spells it differently on Windows.
+      # The standalone MPW Intel runner stalled during optional ccache setup.
+      # Skip this optimization on macOS; the build does not require it.
       - name: Compiler cache
         id: ccache
-        if: ${{ !inputs.macos-combine-only && !(runner.os == 'Windows' && inputs.compiler != 'clang') }}
+        if: ${{ runner.os != 'macOS' && !inputs.macos-combine-only && !(runner.os == 'Windows' && inputs.compiler != 'clang') }}
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
