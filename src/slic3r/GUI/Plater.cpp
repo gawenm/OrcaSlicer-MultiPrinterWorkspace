@@ -4502,22 +4502,41 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
         // ORCA sync unified nozzle combo box
         p->combo_nozzle_dia->Clear();
         if (plate_config) {
-            // Never dispatch by a numeric diameter alone: custom machines can share a
-            // system base/model but differ in G-code, hardware and network identity.
-            // Show the explicit installed preset for each alternate variant.
+            // The printer dropdown owns exact machine identity; the variant box
+            // must not list every saved revision of the same nozzle. Retain
+            // real named variants (e.g. 0.4HS), and choose a specific canonical
+            // system preset for each alternate variant where one is available.
             p->combo_nozzle_dia->Append(from_u8(diameter), {});
             p->plate_nozzle_presets.emplace_back();
             const auto current_name = plate_config->opt_string("printer_settings_id");
+            std::map<std::string, std::vector<const Preset*>> alternatives;
             for (const auto& candidate : bundle.printers) {
                 if (candidate.name == current_name || candidate.is_default || candidate.is_external ||
                     !candidate.is_visible || candidate.printer_technology() != ptFFF ||
                     printer_model.empty() || candidate.config.opt_string("printer_model") != printer_model)
                     continue;
-                const auto candidate_variant = effective_nozzle_variant(candidate.config);
-                if (candidate_variant.empty() || candidate_variant == diameter)
+                const auto variant = effective_nozzle_variant(candidate.config);
+                if (variant.empty() || variant == diameter)
                     continue;
-                p->combo_nozzle_dia->Append(from_u8(candidate_variant + " - " + candidate.name), {});
-                p->plate_nozzle_presets.push_back(candidate.name);
+                alternatives[variant].push_back(&candidate);
+            }
+            for (const auto& entry : alternatives) {
+                const auto& variant = entry.first;
+                const auto& candidates = entry.second;
+                const auto append_candidate = [&](const Preset& candidate) {
+                    p->combo_nozzle_dia->Append(from_u8(variant + " - " + candidate.name), {});
+                    p->plate_nozzle_presets.push_back(candidate.name);
+                };
+                // A system variant is explicit; never guess between multiple
+                // custom machines. They remain available under Printer.
+                bool system_found = false;
+                for (const Preset* candidate : candidates)
+                    if (candidate->is_system) {
+                        append_candidate(*candidate);
+                        system_found = true;
+                    }
+                if (!system_found && candidates.size() == 1)
+                    append_candidate(*candidates.front());
             }
             p->combo_nozzle_dia->SetSelection(0);
         } else {
@@ -15024,7 +15043,7 @@ void Plater::priv::on_action_print_plate(SimpleEvent&)
     if (plate && plate->printer_profile().assigned()) {
         const std::string agent_id = plate_printer_agent_id(plate, preset_bundle);
         if (agent_id.empty()) {
-            show_error(q, _L("Install the matching printer preset for this plate to use its connection."));
+            show_error(q, _L("The plate's printer preset is missing or its hardware settings differ from the installed preset. Reassign this plate to a compatible installed printer and reslice before sending."));
             return;
         }
         if (agent_id == ORCA_PRINTER_AGENT_ID)

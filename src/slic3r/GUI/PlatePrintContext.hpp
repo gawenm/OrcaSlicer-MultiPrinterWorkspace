@@ -12,6 +12,8 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
 
+#include "MPWBeltConnectionBounds.hpp"
+
 #include <utility>
 #include <string>
 #include <vector>
@@ -108,8 +110,20 @@ inline DynamicPrintConfig* plate_print_host_config(const PlatePrinterProfile* pr
             const ConfigOption* saved = profile->config.option(key);
             const ConfigOption* option = candidate.option(key);
             if ((saved == nullptr) != (option == nullptr) ||
-                (saved && (saved->type() != option->type() || !(*saved == *option))))
+                (saved && (saved->type() != option->type() || !(*saved == *option)))) {
+                // A longer belt with the same origin and width still contains
+                // every position in the captured plate. Keep its slicing config;
+                // only resolve the connection from the matching local preset.
+                const auto* belt = profile->config.option<ConfigOptionBool>("belt_printer");
+                const auto* current_belt = candidate.option<ConfigOptionBool>("belt_printer");
+                const auto* old_area = dynamic_cast<const ConfigOptionPoints*>(saved);
+                const auto* new_area = dynamic_cast<const ConfigOptionPoints*>(option);
+                if (std::string(key) == "printable_area" && belt && belt->value &&
+                    current_belt && current_belt->value && old_area && new_area &&
+                    mpw_belt_length_expansion(old_area->values, new_area->values))
+                    continue;
                 return false;
+            }
         }
         return true;
     };
