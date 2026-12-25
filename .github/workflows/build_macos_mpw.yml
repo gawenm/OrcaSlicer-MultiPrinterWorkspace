@@ -3,6 +3,9 @@ name: Build macOS
 # Manually run this one platform without starting Build all.
 # Intel-only MPW #12 build, standalone archive; no release or ARM packaging.
 on:
+  push:
+    branches: [build/mpw12-macos-pencil-20261225]
+    paths: ['.github/workflows/build_macos_mpw.yml']
   workflow_dispatch:
     inputs:
       build-deps-only:
@@ -30,6 +33,6 @@ jobs:
     with:
       os: macos-15-intel
       arch: ${{ matrix.arch }}
-      build-deps-only: ${{ inputs.build-deps-only }}
+      build-deps-only: ${{ inputs.build-deps-only || false }}
     secrets: inherit
 
