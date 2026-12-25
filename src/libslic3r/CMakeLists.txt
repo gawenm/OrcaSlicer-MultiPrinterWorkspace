@@ -812,6 +812,43 @@ target_link_libraries(libslic3r
     )
 
 if (APPLE)
+    # The static dependency build uses PNG_PREFIX=prusaslicer_. On macOS,
+    # another installed png.h can outrank the dependency's system include
+    # directory, resulting in unprefixed symbols at link time. Use the
+    # headers from the same installation as the actual linked archive.
+    get_target_property(_mpw_png_archive PNG::PNG IMPORTED_LOCATION_RELEASE)
+    if (NOT _mpw_png_archive)
+        get_target_property(_mpw_png_archive PNG::PNG IMPORTED_LOCATION)
+    endif ()
+    if (_mpw_png_archive AND _mpw_png_archive MATCHES "\\.a$")
+        get_filename_component(_mpw_png_libdir "${_mpw_png_archive}" DIRECTORY)
+        get_filename_component(_mpw_png_prefix "${_mpw_png_libdir}" DIRECTORY)
+        set(_mpw_png_header "${_mpw_png_prefix}/include/png.h")
+        if (EXISTS "${_mpw_png_header}")
+            set_property(SOURCE PNGReadWrite.cpp APPEND PROPERTY
+                COMPILE_OPTIONS "-include" "${_mpw_png_header}")
+            set_source_files_properties(PNGReadWrite.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+            message(STATUS "MPW: using PNG header paired with archive: ${_mpw_png_header}")
+            include(CMakePushCheckState)
+            include(CheckCXXSourceCompiles)
+            cmake_push_check_state(RESET)
+            set(CMAKE_REQUIRED_LIBRARIES PNG::PNG)
+            set(CMAKE_REQUIRED_FLAGS "-include \"${_mpw_png_header}\"")
+            check_cxx_source_compiles([=[
+                #include <png.h>
+                int main() {
+                    png_structp p = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+                    if (!p) return 1;
+                    png_destroy_read_struct(&p, nullptr, nullptr);
+                    return 0;
+                }
+            ]=] MPW_MAC_PNG_LINKS)
+            cmake_pop_check_state()
+            if (NOT MPW_MAC_PNG_LINKS)
+                message(FATAL_ERROR "MPW: paired static PNG headers and archive failed a link probe")
+            endif ()
+        endif ()
+    endif ()
     find_library(FOUNDATION Foundation REQUIRED)
     find_library(MODELIO ModelIO REQUIRED)
     target_link_libraries(libslic3r PRIVATE ${FOUNDATION} ${MODELIO})
