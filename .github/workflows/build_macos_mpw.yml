@@ -1,11 +1,14 @@
 name: Build macOS
 
-# One-shot Intel MPW #14 using the prior validated dependency archive.
+# Manually run this one platform without starting Build all.
+# Intel-only MPW #12 build, standalone archive; no release or ARM packaging.
 on:
-  push:
-    branches: [build/mpw12-macos-20261224]
-    paths: ['.github/workflows/build_macos_mpw.yml']
   workflow_dispatch:
+    inputs:
+      build-deps-only:
+        description: Build dependencies only (no installer or tests)
+        type: boolean
+        default: false
 
 concurrency:
   group: mpw-macos-${{ github.ref }}
@@ -17,12 +20,16 @@ permissions:
   checks: write
 
 jobs:
-  intel_hotfix:
-    name: Build Intel MPW #14 with relocated SDK metadata
-    uses: ./.github/workflows/build_orca.yml
+  build_macos_arch:
+    name: Build macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64]
+    uses: ./.github/workflows/build_check_cache.yml
     with:
-      os: macos-26-intel
-      arch: x86_64
-      cache-key: macos-15-intel-x86_64-cache-orcaslicer_deps-build-cf831dbc049af6f0cd22390f62dacbc25ef3bdf28a9f1ff0b3ce3da39fc72050
-      cache-path: deps/build/x86_64
+      os: macos-15-intel
+      arch: ${{ matrix.arch }}
+      build-deps-only: ${{ inputs.build-deps-only }}
     secrets: inherit
+
