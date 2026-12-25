@@ -1,4 +1,4 @@
-#include "Plater.hpp" // MPW candidate header must precede other GUI includes.
+#include "slic3r/GUI/Plater.hpp" // MPW candidate header must precede other GUI includes.
 // The place Plates: plate_list, plate_get_settings and plate_set_settings, a plate's own settings, written through
 // the code of the Plate Settings dialog and the filament grouping; the plate commands made from menu items, which
 // act on the plate a call names, else on the current plate, through the plate operations (Operations/PlateOps.hpp),
@@ -37,7 +37,6 @@
 #include "slic3r/GUI/Operations/PlateOps.hpp"
 #include "slic3r/GUI/Operations/RunStatus.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
-#include "slic3r/GUI/Plater.hpp"
 #include "slic3r/GUI/PlateSettingsDialog.hpp"
 #include "slic3r/GUI/PresetComboBoxes.hpp"
 #include "slic3r/GUI/TickCode.hpp"
