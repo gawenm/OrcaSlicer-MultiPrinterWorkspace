@@ -429,6 +429,16 @@ bool PlatePrinterProfile::valid() const
            filaments && !filaments->values.empty();
 }
 
+bool PlatePrinterProfile::can_keep_bed_type(const PlatePrinterProfile& previous) const
+{
+    if (!assigned() || !previous.assigned()) return false;
+    const auto* model = config.option<ConfigOptionString>("printer_model");
+    const auto* old_model = previous.config.option<ConfigOptionString>("printer_model");
+    const auto* multiple = config.option<ConfigOptionBool>("support_multi_bed_types");
+    return model && old_model && !model->value.empty() && model->value == old_model->value &&
+           (is_bambu || (multiple && multiple->value));
+}
+
 void PlatePrinterProfile::remove_local_settings()
 {
     // Post-processing commands and host credentials belong to the local installation.

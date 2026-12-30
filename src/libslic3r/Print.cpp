@@ -5949,9 +5949,17 @@ std::string Print::output_filename(const std::string &filename_base) const
     // the same type of filament contains multiple names, support exporting according to the filament name
     auto full_print_config = this->full_print_config();
     const ConfigOptionStrings* filament_settings_id = full_print_config.option<ConfigOptionStrings>("filament_settings_id");
+    // Before export, PrintStatistics uses string placeholders for unknown
+    // values. A single-nozzle, single-filament plate has a known initial tool
+    // (0), so indexing filament_type[initial_tool] must not fail.
+    if (!this->finished() && m_config.nozzle_diameter.size() == 1 &&
+        filament_settings_id && filament_settings_id->values.size() == 1) {
+        config.set_key_value("initial_tool", new ConfigOptionInt(0));
+        config.set_key_value("initial_extruder", new ConfigOptionInt(0));
+    }
     std::string filament_name = "";
     auto extruders = this->extruders(true);
-    if(!extruders.empty()) {
+    if(filament_settings_id && !extruders.empty()) {
         // first extruder is the default extruder
         int extruder_id = extruders.front();
         if(filament_settings_id->values.size() > extruder_id) {

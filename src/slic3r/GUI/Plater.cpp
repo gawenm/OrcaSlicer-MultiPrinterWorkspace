@@ -4118,6 +4118,8 @@ static Preset plate_compatibility_preset(const PresetCollection& collection, con
         parent = parents->values[index];
     preset.config.apply(config);
     Preset::inherits(preset.config) = std::move(parent);
+    if (is_printer)
+        collection.normalize_printer_nozzle_family(preset);
     return preset;
 }
 
@@ -4502,18 +4504,22 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
         // ORCA sync unified nozzle combo box
         p->combo_nozzle_dia->Clear();
         if (plate_config) {
-            // The printer dropdown owns exact machine identity; the variant box
-            // must not list every saved revision of the same nozzle. Retain
-            // real named variants (e.g. 0.4HS), and choose a specific canonical
-            // system preset for each alternate variant where one is available.
+            // The printer dropdown owns exact machine identity. For custom
+            // profiles offer explicitly named alternates for the same local
+            // machine instead of silently choosing a stock printer or disabling
+            // the selector when more than one revision has the alternate size.
             p->combo_nozzle_dia->Append(from_u8(diameter), {});
             p->plate_nozzle_presets.emplace_back();
             const auto current_name = plate_config->opt_string("printer_settings_id");
+            const Preset* current_preset = bundle.printers.find_preset(current_name, false);
+            const bool custom = current_preset && current_preset->name == current_name && !current_preset->is_system;
             std::map<std::string, std::vector<const Preset*>> alternatives;
             for (const auto& candidate : bundle.printers) {
                 if (candidate.name == current_name || candidate.is_default || candidate.is_external ||
                     !candidate.is_visible || candidate.printer_technology() != ptFFF ||
                     printer_model.empty() || candidate.config.opt_string("printer_model") != printer_model)
+                    continue;
+                if (custom && !custom_nozzle_variant_peer(*current_preset, candidate))
                     continue;
                 const auto variant = effective_nozzle_variant(candidate.config);
                 if (variant.empty() || variant == diameter)
@@ -4527,8 +4533,13 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
                     p->combo_nozzle_dia->Append(from_u8(variant + " - " + candidate.name), {});
                     p->plate_nozzle_presets.push_back(candidate.name);
                 };
-                // A system variant is explicit; never guess between multiple
-                // custom machines. They remain available under Printer.
+                // Named alternatives are explicit choices, including multiple
+                // revisions on the same local endpoint. Do not guess a winner.
+                if (custom) {
+                    for (const Preset* candidate : candidates)
+                        append_candidate(*candidate);
+                    continue;
+                }
                 bool system_found = false;
                 for (const Preset* candidate : candidates)
                     if (candidate->is_system) {
@@ -25188,16 +25199,32 @@ static PlatePrinterProfile change_plate_machine(const PresetBundle& bundle, cons
     PresetBundle staged(bundle);
     if (current.assigned())
         staged.load_config_model("Plate settings.3mf", current.config);
+    const auto installed = std::find_if(bundle.printers.begin(), bundle.printers.end(),
+        [&name](const Preset& preset) { return preset.name == name; });
+    if (installed == bundle.printers.end())
+        return {};
     staged.printers.select_preset_by_name(name, true);
     if (staged.printers.get_selected_preset_name() != name)
         return {};
+    // Loading a plate snapshot can restore an outdated preset with this
+    // very name. Use the installed version before resolving its process.
+    staged.printers.get_edited_preset().config = installed->config;
     staged.update_compatible(PresetSelectCompatibleType::Always);
     staged.update_multi_material_filament_presets();
     const auto bed_type = staged.printers.get_edited_preset().get_default_bed_type(&staged);
     staged.project_config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(bed_type));
     PlatePrinterProfile profile{staged.full_config(false), staged.is_bbl_vendor()};
-    if (current.assigned() && current.config.opt_string("printer_model") == profile.config.opt_string("printer_model"))
-        profile.physical_printer_id = current.physical_printer_id;
+    if (profile.can_keep_bed_type(current)) {
+        if (const auto* bed = current.config.option<ConfigOptionEnum<BedType>>("curr_bed_type");
+            bed && bed->value > btDefault && bed->value < btCount)
+            profile.config.set_key_value("curr_bed_type", bed->clone());
+    }
+    if (current.assigned() && current.config.opt_string("printer_model") == profile.config.opt_string("printer_model")) {
+        const auto* previous = bundle.printers.find_preset(current.config.opt_string("printer_settings_id"), false);
+        if (previous && (previous->name == name || (previous->is_system && installed->is_system) ||
+                         custom_nozzle_variant_peer(*previous, *installed)))
+            profile.physical_printer_id = current.physical_printer_id;
+    }
     profile.config.update_plugin_manifest();
     profile.remove_local_settings();
     return profile;
@@ -25552,11 +25579,28 @@ void Plater::update_plates_using_printer_preset(const std::string& previous_name
             continue;
 
         auto profile = current;
-        for (const auto& key : Preset::printer_options()) {
+        const auto* old_nozzles = current.config.option("nozzle_diameter");
+        const auto* new_nozzles = preset->config.option("nozzle_diameter");
+        const auto* parents = current.config.option<ConfigOptionStrings>("inherits_group");
+        const bool family_changed = current.config.opt_string("printer_variant") != preset->config.opt_string("printer_variant") ||
+            (old_nozzles && new_nozzles && !(*old_nozzles == *new_nozzles)) ||
+            (parents && !parents->values.empty() && parents->values.back() != preset->inherits());
+        if (family_changed) {
+            try {
+                profile = change_plate_machine(bundle, current, saved_name);
+            } catch (const std::exception& error) {
+                show_error(this, from_u8(error.what()));
+                return;
+            }
+        } else for (const auto& key : Preset::printer_options()) {
             if (key == "flashforge_serial_number")
                 continue;
             if (const auto* value = preset->config.option(key))
                 profile.config.set_key_value(key, value->clone());
+        }
+        if (!profile.valid()) {
+            show_error(this, _L("The saved printer preset could not be applied to its plates."));
+            return;
         }
         profile.config.opt_string("printer_settings_id", true) = saved_name;
         if (profile.config.opt_string("printer_model") != current.config.opt_string("printer_model"))
@@ -25678,25 +25722,28 @@ void Plater::set_plate_preset(Preset::Type type, const std::string& name, size_t
     if (is_printer) {
         const auto& project_name = bundle.printers.get_edited_preset().name;
         const auto row = profile.row_printer_name(project_name);
-        if (row == name)
-            return;
         std::vector<std::pair<PartPlate*, PlatePrinterProfile>> updates;
         try {
             for (auto* member : p->partplate_list.get_plate_list()) {
                 const auto& current = member->printer_profile();
-                if (current.row_printer_name(project_name) != row)
+                if (current.row_printer_name(project_name) != row ||
+                    (!current.assigned() && row == name))
                     continue;
                 auto replacement = change_plate_machine(bundle, current, name);
                 if (!replacement.valid()) {
                     show_error(this, _L("The selected printer profile does not contain a complete FFF configuration."));
                     return;
                 }
-                updates.emplace_back(member, std::move(replacement));
+                if (replacement.config != current.config ||
+                    replacement.physical_printer_id != current.physical_printer_id)
+                    updates.emplace_back(member, std::move(replacement));
             }
         } catch (const std::exception& error) {
             show_error(this, from_u8(error.what()));
             return;
         }
+        if (updates.empty())
+            return;
         take_snapshot(_u8L("Change printer for plate row"));
         p->partplate_list.reload_all_objects();
         for (auto& [member, replacement] : updates) {

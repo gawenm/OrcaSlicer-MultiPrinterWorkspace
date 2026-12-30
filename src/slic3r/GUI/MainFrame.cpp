@@ -4305,6 +4305,22 @@ void MainFrame::load_config_file()
 
 std::vector<std::string> MainFrame::import_configs(std::vector<std::string> files, std::function<int(const std::string &)> confirm)
 {
+    // Importing an updated machine with the same name must refresh assigned
+    // plates too. Only snapshot the installed profiles actually used by plates.
+    std::vector<std::pair<std::string, DynamicPrintConfig>> assigned_printers_before;
+    if (m_plater) {
+        auto& printers = wxGetApp().preset_bundle->printers;
+        for (auto* plate : m_plater->get_partplate_list().get_plate_list()) {
+            if (!plate->printer_profile().assigned()) continue;
+            const auto name = plate->printer_profile().config.opt_string("printer_settings_id");
+            if (std::any_of(assigned_printers_before.begin(), assigned_printers_before.end(),
+                            [&name](const auto& entry) { return entry.first == name; }))
+                continue;
+            if (const auto* installed = printers.find_preset(name, false, true);
+                installed && installed->name == name)
+                assigned_printers_before.emplace_back(name, installed->config);
+        }
+    }
     wxGetApp().preset_bundle->import_presets(files, confirm, ForwardCompatibilitySubstitutionRule::Enable, *wxGetApp().app_config);
     if (!files.empty()) {
         wxGetApp().app_config->update_config_dir(get_dir_name(files.back()));
@@ -4316,6 +4332,14 @@ std::vector<std::string> MainFrame::import_configs(std::vector<std::string> file
         }
     }
     wxGetApp().preset_bundle->update_compatible(PresetSelectCompatibleType::Always);
+    if (m_plater && !files.empty()) {
+        auto& printers = wxGetApp().preset_bundle->printers;
+        for (const auto& [name, before] : assigned_printers_before) {
+            const auto* installed = printers.find_preset(name, false, true);
+            if (installed && installed->name == name && installed->config != before)
+                m_plater->update_plates_using_printer_preset(name, name);
+        }
+    }
     update_side_preset_ui();
     return files;
 }

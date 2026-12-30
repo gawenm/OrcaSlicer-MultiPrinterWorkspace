@@ -4241,12 +4241,17 @@ DynamicPrintConfig PartPlate::build_print_config(PresetBundle& bundle) const
 
 void PartPlate::set_printer_profile(PlatePrinterProfile profile, bool reset_machine_overrides)
 {
+    const bool keep_bed_type = profile.can_keep_bed_type(m_printer_profile);
     m_printer_profile = std::move(profile);
     invalidate_plate_name_texture();
-    // These overrides refer to the former machine's bed types or tool layout.
-    if (reset_machine_overrides)
-        for (const char* key : {"curr_bed_type", "filament_map", "filament_volume_map", "filament_nozzle_map", "filament_map_mode"})
+    // Preserve the plate's explicit bed choice when only the nozzle variant
+    // changes. Tool mappings must still be rebuilt for a different extruder.
+    if (reset_machine_overrides) {
+        if (!keep_bed_type)
+            m_config.erase("curr_bed_type");
+        for (const char* key : {"filament_map", "filament_volume_map", "filament_nozzle_map", "filament_map_mode"})
             m_config.erase(key);
+    }
     update_slice_result_valid_state(false);
     if (m_print)
         m_print->set_gcode_file_invalidated();
@@ -4293,6 +4298,8 @@ std::string PartPlate::printer_profile_slice_error()
     }
     if (m_printer_profile.assigned()) {
         const auto& config = m_printer_profile.config;
+        if (has_mismatched_numeric_nozzle_family(config))
+            return _u8L("This plate has a mismatched nozzle family. Choose the correct installed printer preset again before slicing.");
         const auto filaments = get_extruders(true, config, config, false);
         const auto slot_count = config.option<ConfigOptionStrings>("filament_type")->values.size();
         if (std::any_of(filaments.begin(), filaments.end(), [slot_count](int id) { return id > 0 && size_t(id) > slot_count; }))

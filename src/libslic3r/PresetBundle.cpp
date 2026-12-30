@@ -8754,6 +8754,9 @@ static void normalize_compatible_field(Preset &preset, const char *field_key, Pr
 // preset is copied into the edited preset by select_preset (no spurious "modified" flag).
 void PresetBundle::normalize_compatible_presets()
 {
+    for (Preset& preset : this->printers)
+        this->printers.normalize_printer_nozzle_family(preset);
+    this->printers.normalize_printer_nozzle_family(this->printers.get_edited_preset());
     // compatible_printers references a printer preset; compatible_prints (filaments / SLA materials)
     // references a process preset. System presets are normalized too: a vendor profile can itself
     // reference a sibling preset by a name that was later renamed, and the rewrite is in-memory only
@@ -8773,6 +8776,7 @@ void PresetBundle::normalize_compatible_presets()
 
 void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_print_if_incompatible, PresetSelectCompatibleType select_other_filament_if_incompatible)
 {
+    this->printers.normalize_printer_nozzle_family(this->printers.get_edited_preset());
     const Preset					&printer_preset					    = this->printers.get_edited_preset();
 	const PresetWithVendorProfile    printer_preset_with_vendor_profile = this->printers.get_preset_with_vendor_profile(printer_preset);
 

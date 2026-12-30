@@ -4043,3 +4043,18 @@ TEST_CASE("Print validation warns about crossing sparse infill walls of more tha
     REQUIRE(validate_cubes(config, warnings).string.empty());
     CHECK(count_opt_key(warnings, "sparse_infill_strategy") == (warned ? 1u : 0u));
 }
+
+TEST_CASE("A single filament can be indexed in the filename before G-code export", "[Print][Regression]")
+{
+    Model model;
+    add_named_cube(model, "SingleMaterial");
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.4});
+    config.set_key_value("filament_settings_id", new ConfigOptionStrings{"Test PETG"});
+    config.set_key_value("filament_type", new ConfigOptionStrings{"PETG"});
+    config.set_key_value("filename_format", new ConfigOptionString("{filament_type[initial_tool]}"));
+    Print print;
+    print.auto_assign_extruders(model.objects.front());
+    print.apply(model, config);
+    CHECK(print.output_filename() == "PETG.gcode");
+}

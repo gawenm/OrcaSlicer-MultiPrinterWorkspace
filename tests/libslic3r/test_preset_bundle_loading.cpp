@@ -9520,3 +9520,54 @@ TEST_CASE("The cloud diff force-emits a disabled override only where the cloud w
     // An ironing override defaults to nil: an absent key stays nil, so it is not sent.
     CHECK(key_values.count("filament_ironing_flow") == 0);
 }
+
+TEST_CASE("A custom single nozzle resolves its actual system family without losing machine settings", "[Preset][Regression]")
+{
+    PresetBundle bundle;
+    const auto install = [&](const std::string& name, double diameter, const std::string& variant, double min, double max) {
+        auto config = bundle.printers.default_preset().config;
+        config.opt_string("printer_model", true) = "Test machine";
+        config.opt_string("printer_variant", true) = variant;
+        config.opt_string("default_print_profile", true) = "Standard " + variant;
+        config.set_key_value("nozzle_diameter", new ConfigOptionFloats{diameter});
+        config.set_key_value("min_layer_height", new ConfigOptionFloats{min});
+        config.set_key_value("max_layer_height", new ConfigOptionFloats{max});
+        auto& preset = bundle.printers.load_preset("", name, std::move(config), false);
+        preset.is_system = true;
+    };
+    install("Test 04", 0.4, "0.4", 0.08, 0.36);
+    install("Test 06", 0.6, "0.6", 0.12, 0.48);
+    const auto parent = bundle.printers.find_preset("Test 06", false, true)->config;
+    auto custom = parent;
+    Preset::inherits(custom) = "Test 06";
+    custom.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.4});
+    custom.set_key_value("max_layer_height", new ConfigOptionFloats{0.45});
+    custom.opt_string("print_host", true) = "http://test.invalid:8088";
+    custom.opt_string("machine_start_gcode", true) = "PRINT_START CUSTOM=1";
+    bundle.printers.load_preset("", "Custom 04", std::move(custom), false);
+
+    auto* stored = bundle.printers.find_preset("Custom 04", false, true);
+    REQUIRE(stored != nullptr);
+    CHECK(has_mismatched_numeric_nozzle_family(stored->config));
+    REQUIRE(bundle.printers.normalize_printer_nozzle_family(*stored));
+    CHECK_FALSE(has_mismatched_numeric_nozzle_family(stored->config));
+    CHECK(stored->inherits() == "Test 04");
+    CHECK(stored->config.opt_string("printer_variant") == "0.4");
+    CHECK(stored->config.opt_string("default_print_profile") == "Standard 0.4");
+    check_double_vector(stored->config.option<ConfigOptionFloats>("nozzle_diameter")->values, {0.4});
+    check_double_vector(stored->config.option<ConfigOptionFloats>("min_layer_height")->values, {0.08});
+    check_double_vector(stored->config.option<ConfigOptionFloats>("max_layer_height")->values, {0.36});
+    CHECK(stored->config.opt_string("print_host") == "http://test.invalid:8088");
+    CHECK(stored->config.opt_string("machine_start_gcode") == "PRINT_START CUSTOM=1");
+    CHECK_FALSE(bundle.printers.normalize_printer_nozzle_family(*stored));
+
+    auto& process04 = add_inmemory_preset(bundle.prints, "Standard 0.4");
+    process04.config.option<ConfigOptionStrings>("compatible_printers", true)->values = {"Test 04"};
+    auto& process06 = add_inmemory_preset(bundle.prints, "Standard 0.6");
+    process06.config.option<ConfigOptionStrings>("compatible_printers", true)->values = {"Test 06"};
+    const auto printer = bundle.printers.get_preset_with_vendor_profile(*stored);
+    CHECK(is_compatible_with_printer(bundle.prints.get_preset_with_vendor_profile(
+        *bundle.prints.find_preset("Standard 0.4", false, true)), printer));
+    CHECK_FALSE(is_compatible_with_printer(bundle.prints.get_preset_with_vendor_profile(
+        *bundle.prints.find_preset("Standard 0.6", false, true)), printer));
+}

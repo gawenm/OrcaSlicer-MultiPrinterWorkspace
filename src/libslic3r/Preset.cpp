@@ -15,6 +15,7 @@
 #include <map>
 #include <utility>
 #include <cstdlib>
+#include <cmath>
 #include <ostream>
 #include <system_error>
 #include <set>
@@ -923,6 +924,115 @@ bool is_compatible_with_print(const PresetWithVendorProfile &preset, const Prese
             compatible_prints->values.end();
 }
 
+// Return the diameter only for a plain numeric variant. Named high-flow and
+// mixed-nozzle variants have separate compatibility semantics.
+static std::optional<double> mpw_numeric_variant(const std::string& variant)
+{
+    if (variant.empty() || variant.find_first_not_of("0123456789.") != std::string::npos)
+        return std::nullopt;
+    double result = 0.;
+    double fraction = 0.;
+    bool digit = false;
+    for (char c : variant) {
+        if (c == '.') {
+            if (fraction != 0.) return std::nullopt;
+            fraction = 1.;
+        } else {
+            digit = true;
+            if (fraction == 0.) result = result * 10. + (c - '0');
+            else { fraction *= .1; result += (c - '0') * fraction; }
+        }
+    }
+    return digit && result > 0. && std::isfinite(result) ? std::optional<double>(result) : std::nullopt;
+}
+
+static std::string mpw_config_string(const DynamicPrintConfig& config, const char* key)
+{
+    const auto* option = config.option<ConfigOptionString>(key);
+    return option ? option->value : std::string{};
+}
+
+static std::optional<double> mpw_single_nozzle(const DynamicPrintConfig& config)
+{
+    const auto* values = config.option<ConfigOptionFloats>("nozzle_diameter");
+    if (!values || values->values.size() != 1 || !std::isfinite(values->values.front()) || values->values.front() <= 0.)
+        return std::nullopt;
+    return values->values.front();
+}
+
+static bool mpw_diameter_equal(double a, double b) { return std::abs(a - b) < 1e-6; }
+
+bool has_mismatched_numeric_nozzle_family(const DynamicPrintConfig& config)
+{
+    const auto nozzle = mpw_single_nozzle(config);
+    const auto variant = mpw_numeric_variant(mpw_config_string(config, "printer_variant"));
+    return nozzle && variant && !mpw_diameter_equal(*nozzle, *variant);
+}
+
+bool PresetCollection::normalize_printer_nozzle_family(Preset& preset) const
+{
+    if (type() != Preset::TYPE_PRINTER || preset.is_system || preset.is_default ||
+        preset.is_external || preset.printer_technology() != ptFFF)
+        return false;
+
+    if (mpw_config_string(preset.config, "printer_model").empty()) return false;
+    const auto actual = mpw_single_nozzle(preset.config);
+    const auto inherited_variant = mpw_numeric_variant(mpw_config_string(preset.config, "printer_variant"));
+    if (!actual || !inherited_variant)
+        return false;
+
+    // Do not discard a user-created inheritance chain, or guess a target for
+    // an unknown model. The direct parent must be the stale system family.
+    const Preset* old_parent = get_preset_parent(preset);
+    if (!old_parent || !old_parent->is_system ||
+        mpw_config_string(old_parent->config, "printer_model") != mpw_config_string(preset.config, "printer_model"))
+        return false;
+    const auto parent_nozzle = mpw_single_nozzle(old_parent->config);
+    const auto parent_variant = mpw_numeric_variant(mpw_config_string(old_parent->config, "printer_variant"));
+    if (!parent_nozzle || !parent_variant || !mpw_diameter_equal(*parent_nozzle, *parent_variant) ||
+        mpw_diameter_equal(*actual, *parent_nozzle) ||
+        (!mpw_diameter_equal(*inherited_variant, *parent_nozzle) && !mpw_diameter_equal(*inherited_variant, *actual)))
+        return false;
+
+    const Preset* match = nullptr;
+    for (const auto& candidate : *this) {
+        if (!candidate.is_system || candidate.printer_technology() != ptFFF ||
+            candidate.vendor != old_parent->vendor ||
+            mpw_config_string(candidate.config, "printer_model") != mpw_config_string(preset.config, "printer_model"))
+            continue;
+        const auto nozzle = mpw_single_nozzle(candidate.config);
+        const auto variant = mpw_numeric_variant(mpw_config_string(candidate.config, "printer_variant"));
+        if (!nozzle || !variant || !mpw_diameter_equal(*actual, *nozzle) ||
+            !mpw_diameter_equal(*actual, *variant))
+            continue;
+        if (match) return false; // ambiguous system family: never guess.
+        match = &candidate;
+    }
+    if (!match) return false;
+
+    // Only the family and nozzle-dependent inherited limits are changed.
+    // Preserve custom geometry, speeds, g-code, connection, nozzle material,
+    // and all other machine-specific overrides.
+    Preset::inherits(preset.config) = match->name;
+    preset.config.opt_string("printer_variant", true) = mpw_config_string(match->config, "printer_variant");
+    if (mpw_config_string(preset.config, "default_print_profile") == mpw_config_string(old_parent->config, "default_print_profile"))
+        preset.config.opt_string("default_print_profile", true) = mpw_config_string(match->config, "default_print_profile");
+    for (const char* key : {"min_layer_height", "max_layer_height"}) {
+        auto* current = preset.config.option<ConfigOptionFloats>(key);
+        const auto* previous = old_parent->config.option<ConfigOptionFloats>(key);
+        const auto* next = match->config.option<ConfigOptionFloats>(key);
+        if (!current || !previous || !next || current->values.size() != 1 ||
+            previous->values.size() != 1 || next->values.size() != 1)
+            continue;
+        const double limit = current->values.front();
+        if (mpw_diameter_equal(limit, previous->values.front()) ||
+            (std::string(key) == "max_layer_height" && limit > next->values.front()))
+            current->values.front() = next->values.front();
+    }
+    BOOST_LOG_TRIVIAL(info) << "MPW: repaired nozzle family of " << preset.name << " to " << match->name;
+    return true;
+}
+
 //BBS: If one filament or process preset is compatible with one system printer preset,
 // then we think this filament or process preset should be compatible with all
 // user printer preset which is inherited from this system printer preset.
@@ -932,6 +1042,10 @@ bool is_compatible_with_parent_printer(const PresetWithVendorProfile& preset, co
 {
     auto *compatible_printers     = dynamic_cast<const ConfigOptionStrings*>(preset.preset.config.option("compatible_printers"));
     bool  has_compatible_printers = compatible_printers != nullptr && ! compatible_printers->values.empty();
+    // A stale numeric parent cannot make a different physical nozzle's process compatible.
+    // Exact explicitly compatible custom presets and condition-based checks still work.
+    if (has_mismatched_numeric_nozzle_family(active_printer.preset.config))
+        return false;
     //BBS: FIXME only check the parent now, but should check grand-parent as well.
     return has_compatible_printers &&
            std::find(compatible_printers->values.begin(), compatible_printers->values.end(), active_printer.preset.inherits()) !=

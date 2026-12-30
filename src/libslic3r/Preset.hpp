@@ -485,6 +485,8 @@ void extend_parent_extruders_to_child(DynamicPrintConfig& parent_config, const D
 void pad_printer_variant_vectors(DynamicPrintConfig &config);
 
 bool is_compatible_with_print  (const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_print, const PresetWithVendorProfile &active_printer);
+// A plain numeric single-nozzle family must agree with the physical diameter.
+bool has_mismatched_numeric_nozzle_family(const DynamicPrintConfig& config);
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer, const DynamicPrintConfig *extra_config);
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer);
 // ORCA: same check for callers that hold raw configs rather than Presets (the CLI). Wraps them in
@@ -765,6 +767,8 @@ public:
 	// where the "inherits" profile name is searched for in both m_presets and m_map_system_profile_renamed.
 	const Preset*	get_preset_parent(const Preset& child) const;
 	const Preset*	get_preset_base(const Preset& child) const;
+    // Repair only a user single-nozzle preset with a uniquely matching system family.
+    bool normalize_printer_nozzle_family(Preset& preset) const;
 	// Return the selected preset including the user modifications.
     Preset&         get_edited_preset()         { return m_edited_preset; }
     const Preset&   get_edited_preset() const   { return m_edited_preset; }

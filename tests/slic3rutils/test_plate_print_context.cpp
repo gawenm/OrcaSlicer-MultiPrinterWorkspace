@@ -274,3 +274,27 @@ TEST_CASE("Unbound plate only auto-selects a unique compatible physical printer"
     CHECK(unique_compatible_plate_device("C11", {&p1s_a, &p1s_b}) == nullptr);
     CHECK(unique_compatible_plate_device("C11", {&p1s_b, &p1s_a}) == nullptr);
 }
+
+TEST_CASE("Custom nozzle alternatives retain the local machine identity", "[plate][Regression]")
+{
+    PresetBundle bundle;
+    Preset current(Preset::TYPE_PRINTER, "Local 0.4", false);
+    current.config = bundle.printers.default_preset().config;
+    current.config.opt_string("printer_model", true) = "Local cartesian";
+    current.config.opt_string("print_host", true) = "http://test.invalid:8088";
+    current.config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.4});
+    Preset alternative = current;
+    alternative.name = "Local 0.6";
+    alternative.config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.6});
+    CHECK(custom_nozzle_variant_peer(current, alternative));
+    alternative.name = "Local 0.6 revision 2";
+    CHECK(custom_nozzle_variant_peer(current, alternative));
+    alternative.config.opt_string("print_host", true) = "http://different.invalid:8088";
+    CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+    alternative = current;
+    alternative.is_system = true;
+    CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+    alternative = current;
+    alternative.config.set("printable_height", 999.);
+    CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+}

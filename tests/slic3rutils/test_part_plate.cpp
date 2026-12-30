@@ -216,3 +216,22 @@ TEST_CASE("A mixed filament a part sets for its outer wall stands for its compon
     CHECK(on_plate.plate.get_extruders(false, config, config, false) == std::vector<int>{1, 3});
     CHECK(on_plate.plate.get_extruders_under_cli(false, config) == std::vector<int>{1, 2});
 }
+
+TEST_CASE("Changing a nozzle preserves the bed override on the same printer model", "[PartPlate][Regression]")
+{
+    auto config = DynamicPrintConfig::full_print_config();
+    config.opt_string("printer_model", true) = "Test bed";
+    config.opt_string("printer_settings_id", true) = "Test nozzle 0.4";
+    config.set("support_multi_bed_types", true);
+    config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.4});
+    PartPlate plate;
+    plate.set_printer_profile({config, false});
+    plate.config()->set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(btPTE));
+    config.opt_string("printer_settings_id", true) = "Test nozzle 0.6";
+    config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.6});
+    plate.set_printer_profile({config, false});
+    CHECK(plate.get_bed_type(false) == btPTE);
+    config.opt_string("printer_model", true) = "Different bed";
+    plate.set_printer_profile({config, false});
+    CHECK(plate.get_bed_type(false) == btDefault);
+}

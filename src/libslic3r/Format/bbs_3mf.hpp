@@ -90,6 +90,7 @@ struct PlatePrinterProfile
         return assigned() ? config.opt_string("printer_settings_id") : project_printer;
     }
     bool valid() const;
+    bool can_keep_bed_type(const PlatePrinterProfile& previous) const;
     void remove_local_settings();
 };
 
