@@ -971,7 +971,7 @@ bool has_mismatched_numeric_nozzle_family(const DynamicPrintConfig& config)
 
 bool PresetCollection::normalize_printer_nozzle_family(Preset& preset) const
 {
-    if (type() != Preset::TYPE_PRINTER || preset.is_system || preset.is_default ||
+    if (type() != Preset::TYPE_PRINTER || !preset.is_user() ||
         preset.is_external || preset.printer_technology() != ptFFF)
         return false;
 
