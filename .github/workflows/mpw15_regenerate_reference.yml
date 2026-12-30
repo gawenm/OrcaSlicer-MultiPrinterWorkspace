@@ -1,0 +1,45 @@
+name: MPW 15 authoritative command reference regeneration
+on:
+  push:
+    branches:
+      - qa/mpw15-test-repairs-20261230
+    paths:
+      - '.github/workflows/mpw15_regenerate_reference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  regenerate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 9ab22b00dbf6ddbc644507b570c08b5b45966961
+      - uses: ./.github/actions/apt-install-deps
+      - uses: actions/download-artifact@v8
+        with:
+          name: 9ab22b00dbf6ddbc644507b570c08b5b45966961-tests-linux-x86_64
+          github-token: ${{ github.token }}
+          run-id: 52684112731
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~4.3.0"
+      - name: Regenerate exact reference from compiled test catalog and verify
+        run: |
+          set -euo pipefail
+          tar -xf build_tests.tar
+          regex='^the checked-in command reference matches the catalog$'
+          ORCA_UPDATE_COMMAND_REFERENCE=1 ctest --test-dir build/tests -C Release -R "$regex" --no-tests=error --output-on-failure
+          ctest --test-dir build/tests -C Release -R "$regex" --no-tests=error --output-on-failure --output-junit "$GITHUB_WORKSPACE/reference-verification.xml"
+          git diff --check -- tests/data/command_catalog.json
+          git diff --exit-code -- tests/data/command_catalog.json && exit 1 || test "$?" -eq 1
+          sha256sum tests/data/command_catalog.json | tee generated-reference.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: authoritative-command-reference
+          path: |
+            tests/data/command_catalog.json
+            generated-reference.sha256
+            reference-verification.xml
+          if-no-files-found: error
