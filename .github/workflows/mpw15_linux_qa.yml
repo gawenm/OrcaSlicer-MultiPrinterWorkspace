@@ -1,0 +1,53 @@
+name: MPW 15 Linux x86-64 regression QA
+on:
+  push:
+    branches:
+      - qa/mpw15-linux-x86_64-20261229
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  checks: write
+
+concurrency:
+  group: mpw15-linux-qa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_linux:
+    name: Build Linux x86-64 (hosted, no deployment)
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+      arch: ""
+      build-deps-only: false
+
+  unit_tests_linux:
+    name: Linux x86-64 / Unit Tests
+    needs: build_linux
+    if: ${{ !cancelled() && needs.build_linux.result == 'success' }}
+    uses: ./.github/workflows/unit_tests.yml
+    with:
+      os: ubuntu-24.04
+      artifact: ${{ github.sha }}-tests-linux-x86_64
+
+  slice_check_linux:
+    name: Linux x86-64 / Profile slice regression
+    needs: build_linux
+    if: ${{ !cancelled() && needs.build_linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download matching profile validator
+        uses: actions/download-artifact@v8
+        with:
+          pattern: OrcaSlicer_profile_validator_Linux_ubuntu_*
+          merge-multiple: true
+          path: validator-bin
+      - name: Check shipped profiles and slicing expressions
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          chmod +x validator-bin/OrcaSlicer_profile_validator
+          ./validator-bin/OrcaSlicer_profile_validator -p "${{ github.workspace }}/resources/profiles" -s -l 2
