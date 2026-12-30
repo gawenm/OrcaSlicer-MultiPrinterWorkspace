@@ -962,6 +962,24 @@ static std::optional<double> mpw_single_nozzle(const DynamicPrintConfig& config)
 
 static bool mpw_diameter_equal(double a, double b) { return std::abs(a - b) < 1e-6; }
 
+bool custom_nozzle_variant_peer(const Preset& current, const Preset& candidate)
+{
+    if (current.is_system || candidate.is_system || candidate.is_external ||
+        candidate.is_default || candidate.printer_technology() != ptFFF)
+        return false;
+    const auto model = mpw_config_string(current.config, "printer_model");
+    if (model.empty() || model != mpw_config_string(candidate.config, "printer_model") ||
+        mpw_config_string(current.config, "print_host") != mpw_config_string(candidate.config, "print_host") ||
+        mpw_config_string(current.config, "printhost_port") != mpw_config_string(candidate.config, "printhost_port"))
+        return false;
+    for (const char* key : {"printable_area", "printable_height"}) {
+        const auto* a = current.config.option(key);
+        const auto* b = candidate.config.option(key);
+        if (!a || !b || !(*a == *b)) return false;
+    }
+    return true;
+}
+
 bool has_mismatched_numeric_nozzle_family(const DynamicPrintConfig& config)
 {
     const auto nozzle = mpw_single_nozzle(config);
@@ -1032,6 +1050,61 @@ bool PresetCollection::normalize_printer_nozzle_family(Preset& preset) const
     BOOST_LOG_TRIVIAL(info) << "MPW: repaired nozzle family of " << preset.name << " to " << match->name;
     return true;
 }
+
+std::optional<Preset> PresetCollection::make_custom_nozzle_variant(const Preset& source, const std::string& variant) const
+{
+    const auto requested = mpw_numeric_variant(variant);
+    const auto old_size = mpw_single_nozzle(source.config);
+    const auto old_variant = mpw_numeric_variant(mpw_config_string(source.config, "printer_variant"));
+    if (!requested || !old_size || !old_variant || !mpw_diameter_equal(*old_size, *old_variant) ||
+        mpw_diameter_equal(*requested, *old_size) || *requested < .1 || *requested > 2.0 ||
+        !source.is_user() || source.is_external || source.printer_technology() != ptFFF)
+        return std::nullopt;
+    Preset result = source;
+    result.config.set_key_value("nozzle_diameter", new ConfigOptionFloats{*requested});
+    // Reuse the same exact-family repair validated for installed machine imports.
+    if (!normalize_printer_nozzle_family(result) || has_mismatched_numeric_nozzle_family(result.config))
+        return std::nullopt;
+    const auto* parent = get_preset_parent(result);
+    const auto* previous = get_preset_parent(source);
+    if (!parent || !previous || parent == previous) return std::nullopt;
+    // Rebase inherited nozzle-specific metadata, leaving every custom field,
+    // host, geometry and machine gcode untouched. Do not guess a flow variant.
+    auto inherit_variant_key = [&](const std::string& key) {
+        const auto* a = source.config.option(key);
+        const auto* b = previous->config.option(key);
+        const auto* c = parent->config.option(key);
+        if (!a || !b || !c) return true;
+        if (*a == *b) {
+            result.config.set_key_value(key, c->clone());
+            return true;
+        }
+        // A per-variant custom vector cannot be carried across a different
+        // number of variants without a user decision about which value belongs.
+        const auto* av = dynamic_cast<const ConfigOptionVectorBase*>(a);
+        const auto* cv = dynamic_cast<const ConfigOptionVectorBase*>(c);
+        return !av || !cv || av->size() == cv->size();
+    };
+    for (const char* key : {"default_filament_profile", "extruder_variant_list",
+                            "nozzle_height", "default_nozzle_volume_type"})
+        if (!inherit_variant_key(key)) return std::nullopt;
+    for (const auto& key : printer_options_with_variant_1)
+        if (!inherit_variant_key(key)) return std::nullopt;
+    for (const auto& key : printer_options_with_variant_2)
+        if (!inherit_variant_key(key)) return std::nullopt;
+    pad_printer_variant_vectors(result.config);
+    const auto* min = result.config.option<ConfigOptionFloats>("min_layer_height");
+    const auto* max = result.config.option<ConfigOptionFloats>("max_layer_height");
+    if (!min || !max || min->values.size() != 1 || max->values.size() != 1 ||
+        min->values.front() > max->values.front() || max->values.front() > *requested ||
+        min->values.front() < 0. || !std::isfinite(min->values.front()) || !std::isfinite(max->values.front()))
+        return std::nullopt;
+    // The new name, file and settings ID are allocated by save_current_preset.
+    result.setting_id.clear();
+    result.base_id.clear();
+    return result;
+}
+
 
 //BBS: If one filament or process preset is compatible with one system printer preset,
 // then we think this filament or process preset should be compatible with all

@@ -487,6 +487,8 @@ void pad_printer_variant_vectors(DynamicPrintConfig &config);
 bool is_compatible_with_print  (const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_print, const PresetWithVendorProfile &active_printer);
 // A plain numeric single-nozzle family must agree with the physical diameter.
 bool has_mismatched_numeric_nozzle_family(const DynamicPrintConfig& config);
+// Local user presets for the same machine, not a stock replacement.
+bool custom_nozzle_variant_peer(const Preset& current, const Preset& candidate);
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer, const DynamicPrintConfig *extra_config);
 bool is_compatible_with_printer(const PresetWithVendorProfile &preset, const PresetWithVendorProfile &active_printer);
 // ORCA: same check for callers that hold raw configs rather than Presets (the CLI). Wraps them in
@@ -769,6 +771,9 @@ public:
 	const Preset*	get_preset_base(const Preset& child) const;
     // Repair only a user single-nozzle preset with a uniquely matching system family.
     bool normalize_printer_nozzle_family(Preset& preset) const;
+    // Prepare a new local variant without changing the source or selection.
+    // Refuse unknown, ambiguous, multi-nozzle, or managed profile families.
+    std::optional<Preset> make_custom_nozzle_variant(const Preset& source, const std::string& variant) const;
 	// Return the selected preset including the user modifications.
     Preset&         get_edited_preset()         { return m_edited_preset; }
     const Preset&   get_edited_preset() const   { return m_edited_preset; }

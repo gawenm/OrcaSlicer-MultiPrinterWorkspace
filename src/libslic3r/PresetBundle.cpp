@@ -5374,6 +5374,24 @@ bool PresetBundle::check_filament_temp_equation_by_printer_type_and_nozzle_for_m
 
 Preset *PresetBundle::get_similar_printer_preset(std::string printer_model, std::string printer_variant)
 {
+    const auto& current = printers.get_edited_preset();
+    const bool from_current = printer_model.empty();
+    if (from_current && !printer_variant.empty() && !current.is_system && !current.is_default &&
+        current.printer_technology() == ptFFF) {
+        if (current.config.opt_string("printer_variant") == printer_variant &&
+            !has_mismatched_numeric_nozzle_family(current.config))
+            return &printers.get_selected_preset();
+        Preset* match = nullptr;
+        for (auto& candidate : printers.m_presets) {
+            if (!custom_nozzle_variant_peer(current, candidate) ||
+                candidate.config.opt_string("printer_variant") != printer_variant ||
+                has_mismatched_numeric_nozzle_family(candidate.config))
+                continue;
+            if (match) return nullptr; // distinct named peers require an explicit choice
+            match = &candidate;
+        }
+        return match;
+    }
     if (printer_model.empty())
         printer_model = printers.get_selected_preset().config.opt_string("printer_model");
     if (printer_model.empty()) // ORCA ensure a compatible model exist. fixes switches to blank preset if preset has no inherited value
@@ -5395,15 +5413,21 @@ Preset *PresetBundle::get_similar_printer_preset(std::string printer_model, std:
     else if (auto n = prefer_printer.find(printer_variant_old); n != std::string::npos)
         prefer_printer = printer_model + " " + printer_variant_old + prefer_printer.substr(n + printer_variant_old.length());
     if (auto iter = printer_presets.find(prefer_printer); iter != printer_presets.end()) {
-        return iter->second;
+        if (printer_variant.empty() || (iter->second->config.opt_string("printer_variant") == printer_variant &&
+            !has_mismatched_numeric_nozzle_family(iter->second->config)))
+            return iter->second;
     }
+    const bool explicit_variant = !printer_variant.empty();
     if (printer_variant.empty())
         printer_variant = printer_variant_old;
     for (auto& preset : printer_presets) {
-        if (preset.second->config.opt_string("printer_variant") == printer_variant)
+        if (preset.second->config.opt_string("printer_variant") == printer_variant &&
+            !has_mismatched_numeric_nozzle_family(preset.second->config))
             return preset.second;
     }
-    return printer_presets.begin()->second;
+    // An explicit nozzle choice must never silently resolve to another
+    // diameter, e.g. a custom belt printer with only its original 0.4 preset.
+    return explicit_variant ? nullptr : printer_presets.begin()->second;
 }
 
 void PresetBundle::install_slot_filaments(AppConfig &config)

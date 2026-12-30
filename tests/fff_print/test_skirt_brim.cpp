@@ -59,6 +59,32 @@ static int brim_count(const Print &print)
     return n;
 }
 
+// These specific tests exercise an unrestricted brim footprint, not clipping at
+// a physical bed edge. init_print arranges on InfiniteBed centered at (0,0),
+// whereas the default printable area starts at (0,0). Give the fixtures a
+// matching finite bed and assert room for their entire brim.
+static constexpr const char* centered_brim_fixture_bed = "-100x-100,100x-100,100x100,-100x100";
+
+static void require_unclipped_brim_fixture(const Print& print)
+{
+    const BoundingBox bed = Polygon::new_scale(print.config().printable_area.values).bounding_box();
+    const coord_t margin = scaled(10.); // Larger than every brim width under test below.
+    for (const PrintObject* object : print.objects()) {
+        REQUIRE_FALSE(object->layers().empty());
+        for (const PrintInstance& instance : object->instances()) {
+            const Point shift = instance.shift_without_plate_offset();
+            for (const ExPolygon& slice : object->layers().front()->lslices)
+                for (const Point& point : slice.contour.points) {
+                    const Point p = point + shift;
+                    REQUIRE(p.x() >= bed.min.x() + margin);
+                    REQUIRE(p.y() >= bed.min.y() + margin);
+                    REQUIRE(p.x() <= bed.max.x() - margin);
+                    REQUIRE(p.y() <= bed.max.y() - margin);
+                }
+        }
+    }
+}
+
 // Total brim loops across all objects.
 static size_t brim_loop_count(Print &print)
 {
@@ -353,6 +379,7 @@ TEST_CASE("Outer-only brim ears stay out of model holes", "[SkirtBrim]")
     DYNAMIC_SECTION("brim_ears_outer_only=" << outer_only) {
         Print print;
         init_and_process_print({ TestMesh::cube_with_concave_hole }, print, {
+            { "printable_area",             centered_brim_fixture_bed },
             { "skirt_loops",                0 },
             { "brim_type",                  "brim_ears" },
             { "brim_width",                 2 },
@@ -362,6 +389,7 @@ TEST_CASE("Outer-only brim ears stay out of model holes", "[SkirtBrim]")
             { "initial_layer_line_width",   0.5 },
         });
 
+        require_unclipped_brim_fixture(print);
         REQUIRE(brim_loop_count(print) > 0);
         CHECK(brim_enters_first_layer_hole(print) != outer_only);
     }
@@ -542,6 +570,7 @@ TEST_CASE("Mouse ears stay on the same corners when the object rotates", "[Skirt
 {
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({
+        { "printable_area",             centered_brim_fixture_bed },
         { "skirt_loops",                0 },
         { "brim_type",                  "brim_ears" },
         { "brim_width",                 3 },
@@ -562,6 +591,7 @@ TEST_CASE("Mouse ears stay on the same corners when the object rotates", "[Skirt
         model.objects.front()->instances.front()->set_transformation(Geometry::Transformation(about_pivot));
         print.apply(model, config);
         print.process();
+        require_unclipped_brim_fixture(print);
         return std::make_pair(brim_loop_count(print), brim_ear_centres(print));
     };
 
@@ -608,22 +638,26 @@ SCENARIO("Brim has the configured number of loops", "[SkirtBrim]") {
         WHEN("Brim is set to 6mm")  {
 	        Print print;
 	        init_and_process_print({cube(20)}, print, {
+                    { "printable_area",           centered_brim_fixture_bed },
                     { "brim_type",                "outer_only" },
                     { "initial_layer_line_width", 1 },
                     { "brim_width",               6 }
 	        });
             THEN("Brim Extrusion collection has 6 loops in it") {
+                require_unclipped_brim_fixture(print);
                 REQUIRE(brim_loop_count(print) == 6);
             }
         }
         WHEN("Brim is set to 6mm, extrusion width 0.5mm")  {
 	        Print print;
 	        init_and_process_print({cube(20)}, print, {
+                    { "printable_area",           centered_brim_fixture_bed },
                     { "brim_type",                "outer_only" },
                     { "brim_width",               6 },
                     { "initial_layer_line_width", 0.5 }
 	        });
             THEN("Brim Extrusion collection has 12 loops in it") {
+                require_unclipped_brim_fixture(print);
                 REQUIRE(brim_loop_count(print) == 12);
             }
         }
@@ -718,6 +752,7 @@ SCENARIO("Skirt and brim generation", "[SkirtBrim]") {
 
         WHEN("brim width to 1 with layer_width of 0.5") {
             config.set_deserialize_strict({
+                { "printable_area",           centered_brim_fixture_bed },
                 { "skirt_loops",              0 },
                 { "initial_layer_line_width", 0.5 },
                 { "brim_type",                "outer_only" },
@@ -726,6 +761,7 @@ SCENARIO("Skirt and brim generation", "[SkirtBrim]") {
             THEN("2 brim lines") {
                 Print print;
                 init_and_process_print({ cube(20) }, print, config);
+                require_unclipped_brim_fixture(print);
                 REQUIRE(brim_loop_count(print) == 2);
             }
         }

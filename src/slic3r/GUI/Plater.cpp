@@ -938,6 +938,9 @@ struct Sidebar::priv
     ComboBox *      combo_nozzle_dia  = nullptr;
     // Indexed by the assigned plate's variant combo; empty entry is current profile.
     std::vector<std::string> plate_nozzle_presets;
+    // A missing local peer is explicitly created from the current user machine,
+    // never replaced by a generic or stock printer.
+    std::map<int, std::string> create_nozzle_choices;
     Label *         label_nozzle_type = nullptr; // read-only nozzle material, one-row layouts only
 
     // Printer - bed
@@ -3105,16 +3108,67 @@ Sidebar::Sidebar(Plater *parent)
             // instead of feeding an extruder card's combo. Deferred, because switching preset
             // rebuilds this very combo.
             const wxString diameter = p->combo_nozzle_dia->GetValue();
-            if (auto* plate = selected_print_plate(p->plater); plate && plate->printer_profile().assigned()) {
+            auto* plate = selected_print_plate(p->plater);
+            const bool assigned = plate && plate->printer_profile().assigned();
+            if (assigned || !p->plate_nozzle_presets.empty()) {
                 const int index = p->combo_nozzle_dia->GetSelection();
                 if (index >= 0 && size_t(index) < p->plate_nozzle_presets.size()) {
                     const auto name = p->plate_nozzle_presets[size_t(index)];
-                    const auto plate_id = plate->id();
-                    if (!name.empty())
-                        p->combo_nozzle_dia->CallAfter([this, plate_id, name]() {
-                            auto* current = selected_print_plate(p->plater);
-                            if (current && current->id() == plate_id && current->printer_profile().assigned())
-                                p->plater->set_selected_plate_printer_preset(name);
+                    const auto item = p->create_nozzle_choices.find(index);
+                    const std::string create = item != p->create_nozzle_choices.end() ? item->second : std::string{};
+                    const std::optional<ObjectID> plate_id = assigned ? std::optional<ObjectID>(plate->id()) : std::nullopt;
+                    const auto original = assigned ? plate->printer_profile().config.opt_string("printer_settings_id")
+                                                   : wxGetApp().preset_bundle->printers.get_selected_preset_name();
+                    if (!name.empty() || !create.empty())
+                        p->combo_nozzle_dia->CallAfter([this, plate_id, original, name, create]() {
+                            auto& printers = wxGetApp().preset_bundle->printers;
+                            auto still_selected = [&]() {
+                                auto* current = selected_print_plate(p->plater);
+                                if (plate_id)
+                                    return current && current->id() == *plate_id && current->printer_profile().assigned() &&
+                                        current->printer_profile().config.opt_string("printer_settings_id") == original;
+                                return (!current || !current->printer_profile().assigned()) &&
+                                    printers.get_selected_preset_name() == original;
+                            };
+                            if (!still_selected()) return;
+                            // Restore the real current choice until the new
+                            // preset has been saved and selected successfully.
+                            p->combo_nozzle_dia->SetSelection(0);
+                            std::string target = name;
+                            if (!create.empty()) {
+                                // Use the installed source for a plate and the edited source for a
+                                // project, so explicitly creating a variant preserves custom edits.
+                                const Preset* source = plate_id ? printers.find_preset(original, false, true)
+                                                                : &printers.get_edited_preset();
+                                if (!source || source->name != original) return;
+                                auto draft = printers.make_custom_nozzle_variant(*source, create);
+                                if (!draft) {
+                                    show_error(p->plater, _L("No unambiguous nozzle family is available for this printer."));
+                                    refresh_plate_presets(true);
+                                    return;
+                                }
+                                // Do not overwrite any preset. New local copies get a unique name.
+                                const std::string base = original + " [" + create + " mm]";
+                                target = base;
+                                for (int i = 2; printers.find_preset(target, false, true); ++i)
+                                    target = base + " (" + std::to_string(i) + ")";
+                                MessageDialog dlg(p->plater,
+                                    wxString::Format(_L("Create %s using your current printer settings? Confirm the matching nozzle is installed and review the new process before printing."), from_u8(target)),
+                                    _L("Create nozzle variant"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION);
+                                if (dlg.ShowModal() != wxID_YES || !still_selected()) {
+                                    refresh_plate_presets(true);
+                                    return;
+                                }
+                                if (!printers.save_current_preset(target, false, false, &*draft, false)) {
+                                    show_error(p->plater, _L("Unable to save the nozzle variant. Your original printer is unchanged."));
+                                    refresh_plate_presets(true);
+                                    return;
+                                }
+                            }
+                            if (plate_id)
+                                p->plater->set_selected_plate_printer_preset(target);
+                            else
+                                wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(target);
                             refresh_plate_presets(true);
                         });
                 }
@@ -4397,6 +4451,7 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
     auto diameters = plate_config ? std::vector<std::string>{} : bundle.printers.diameters_of_selected_printer();
     const auto diameter = effective_nozzle_variant(printer_config);
     p->plate_nozzle_presets.clear();
+    p->create_nozzle_choices.clear();
     if (plate_config && std::find(diameters.begin(), diameters.end(), diameter) == diameters.end() && !diameter.empty())
         diameters.push_back(diameter);
     auto extruder_max_nozzle_count = printer_config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count");
@@ -4503,16 +4558,15 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
 
         // ORCA sync unified nozzle combo box
         p->combo_nozzle_dia->Clear();
-        if (plate_config) {
-            // The printer dropdown owns exact machine identity. For custom
-            // profiles offer explicitly named alternates for the same local
-            // machine instead of silently choosing a stock printer or disabling
-            // the selector when more than one revision has the alternate size.
+        const auto current_name = plate_config ? plate_config->opt_string("printer_settings_id") : printer_preset.name;
+        const Preset* current_preset = plate_config ? bundle.printers.find_preset(current_name, false) : &printer_preset;
+        const bool custom = current_preset && current_preset->name == current_name &&
+                            !current_preset->is_system && !current_preset->is_default;
+        const bool single_custom = custom && nozzle_diameter->values.size() == 1;
+        if (plate_config || single_custom) {
+            // Same explicit named alternatives for both project and plate.
             p->combo_nozzle_dia->Append(from_u8(diameter), {});
             p->plate_nozzle_presets.emplace_back();
-            const auto current_name = plate_config->opt_string("printer_settings_id");
-            const Preset* current_preset = bundle.printers.find_preset(current_name, false);
-            const bool custom = current_preset && current_preset->name == current_name && !current_preset->is_system;
             std::map<std::string, std::vector<const Preset*>> alternatives;
             for (const auto& candidate : bundle.printers) {
                 if (candidate.name == current_name || candidate.is_default || candidate.is_external ||
@@ -4549,6 +4603,22 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
                 if (!system_found && candidates.size() == 1)
                     append_candidate(*candidates.front());
             }
+            if (single_custom) {
+                std::set<std::string> offered;
+                for (const auto& candidate : bundle.printers) {
+                    if (!candidate.is_system || candidate.config.opt_string("printer_model") != printer_model)
+                        continue;
+                    const auto variant = candidate.config.opt_string("printer_variant");
+                    if (variant.empty() || variant == diameter || alternatives.count(variant) || offered.count(variant) ||
+                        !bundle.printers.make_custom_nozzle_variant(*current_preset, variant))
+                        continue;
+                    offered.insert(variant);
+                    const int index = int(p->plate_nozzle_presets.size());
+                    p->combo_nozzle_dia->Append(from_u8(variant) + " - " + _L("Create variant"), {});
+                    p->plate_nozzle_presets.emplace_back();
+                    p->create_nozzle_choices.emplace(index, variant);
+                }
+            }
             p->combo_nozzle_dia->SetSelection(0);
         } else {
             if (!diameter.empty() && std::find(diameters.begin(), diameters.end(), diameter) == diameters.end())
@@ -4579,7 +4649,7 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
     }
     // Assigned plate switches route through the explicit installed printer preset;
     // other device-sync controls still write to the project printer.
-    p->combo_nozzle_dia->Enable(!plate_config || p->plate_nozzle_presets.size() > 1);
+    p->combo_nozzle_dia->Enable(p->plate_nozzle_presets.empty() ? !plate_config : p->plate_nozzle_presets.size() > 1);
     for (auto* group : {p->left_extruder, p->right_extruder, p->single_extruder}) {
         group->Enable(!plate_config);
         if (plate_config)

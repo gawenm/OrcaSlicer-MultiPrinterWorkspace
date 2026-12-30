@@ -9674,3 +9674,83 @@ TEST_CASE("Imported local machines resolve nozzle peers before restart", "[Prese
     project_profile.config.opt_string("printer_variant", true) = "0.4";
     CHECK_FALSE(reopened.printers.normalize_printer_nozzle_family(project_profile));
 }
+
+
+TEST_CASE("Nozzle picker refuses an unavailable exact variant", "[Preset][Regression]")
+{
+    ScopedPresetDataDir data;
+    PresetBundle bundle;
+    auto cfg = bundle.printers.default_preset().config;
+    cfg.opt_string("printer_model", true) = "QA Single Variant";
+    cfg.opt_string("printer_variant", true) = "0.4";
+    cfg.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.4});
+    auto& only = bundle.printers.load_preset("", "QA Custom 04", std::move(cfg), false);
+    only.is_visible = true;
+    bundle.printers.select_preset_by_name("QA Custom 04", true);
+    REQUIRE(bundle.get_similar_printer_preset({}, "0.4") != nullptr);
+    CHECK(bundle.get_similar_printer_preset({}, "0.6") == nullptr);
+    CHECK(bundle.printers.get_selected_preset_name() == "QA Custom 04");
+}
+
+TEST_CASE("A missing custom nozzle variant is prepared without replacing its machine", "[Preset][Regression]")
+{
+    ScopedPresetDataDir data;
+    PresetBundle bundle;
+    auto install = [&](const std::string& name, const std::string& variant, double diameter, double min, double max) {
+        auto config = bundle.printers.default_preset().config;
+        config.opt_string("printer_model", true) = "QA Belt";
+        config.opt_string("printer_variant", true) = variant;
+        config.opt_string("default_print_profile", true) = "Standard " + variant;
+        config.set_key_value("nozzle_diameter", new ConfigOptionFloats{diameter});
+        config.set_key_value("min_layer_height", new ConfigOptionFloats{min});
+        config.set_key_value("max_layer_height", new ConfigOptionFloats{max});
+        auto& preset = bundle.printers.load_preset("", name, std::move(config), false);
+        preset.is_system = true;
+    };
+    install("QA Belt 04", "0.4", .4, .08, .28);
+    install("QA Belt 06", "0.6", .6, .12, .42);
+    auto custom = bundle.printers.find_preset("QA Belt 04", false, true)->config;
+    Preset::inherits(custom) = "QA Belt 04";
+    custom.opt_string("print_host", true) = "http://test.invalid:8088";
+    custom.opt_string("machine_start_gcode", true) = "PRINT_START CUSTOM=1";
+    custom.set_key_value("printable_height", new ConfigOptionFloat(180.0));
+    custom.set_key_value("printable_area", new ConfigOptionPoints({{0,0},{220,0},{220,200},{0,200}}));
+    bundle.printers.load_preset("", "QA LDO", std::move(custom), false);
+    bundle.printers.select_preset_by_name("QA LDO", true);
+    const Preset source = bundle.printers.get_selected_preset();
+    REQUIRE(source.name == "QA LDO");
+    CHECK(bundle.get_similar_printer_preset({}, "0.6") == nullptr); // never the stock belt printer
+    auto draft = bundle.printers.make_custom_nozzle_variant(source, "0.6");
+    REQUIRE(draft);
+    CHECK(draft->inherits() == "QA Belt 06");
+    CHECK(draft->config.opt_string("printer_variant") == "0.6");
+    CHECK(draft->config.opt_string("default_print_profile") == "Standard 0.6");
+    CHECK(draft->config.opt_string("print_host") == "http://test.invalid:8088");
+    CHECK(draft->config.opt_string("machine_start_gcode") == "PRINT_START CUSTOM=1");
+    CHECK(*draft->config.option("printable_area") == *source.config.option("printable_area"));
+    CHECK(*draft->config.option("printable_height") == *source.config.option("printable_height"));
+    check_double_vector(draft->config.option<ConfigOptionFloats>("nozzle_diameter")->values, {.6});
+    check_double_vector(draft->config.option<ConfigOptionFloats>("min_layer_height")->values, {.12});
+    check_double_vector(draft->config.option<ConfigOptionFloats>("max_layer_height")->values, {.42});
+    CHECK(bundle.printers.get_selected_preset().config == source.config);
+    CHECK_FALSE(bundle.printers.make_custom_nozzle_variant(source, "0.8"));
+    CHECK_FALSE(bundle.printers.make_custom_nozzle_variant(source, "0.4"));
+    CHECK_FALSE(bundle.printers.make_custom_nozzle_variant(source, "0.6 High Flow"));
+
+    // Once explicit peer exists, exact selection works without changing printers.
+    bundle.printers.load_preset("", "QA LDO 06", draft->config, false);
+    auto* match = bundle.get_similar_printer_preset({}, "0.6");
+    REQUIRE(match);
+    CHECK(match->name == "QA LDO 06");
+    auto other = draft->config;
+    other.opt_string("print_host", true) = "http://other.invalid:8088";
+    bundle.printers.load_preset("", "QA Other 06", std::move(other), false);
+    match = bundle.get_similar_printer_preset({}, "0.6");
+    REQUIRE(match);
+    CHECK(match->name == "QA LDO 06");
+    bundle.printers.load_preset("", "QA LDO 06 revision 2", draft->config, false);
+    CHECK(bundle.get_similar_printer_preset({}, "0.6") == nullptr);
+
+    install("QA Belt 06 ambiguous", "0.6", .6, .12, .42);
+    CHECK_FALSE(bundle.printers.make_custom_nozzle_variant(source, "0.6"));
+}

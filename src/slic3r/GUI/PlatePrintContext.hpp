@@ -25,31 +25,6 @@ inline PartPlate* selected_print_plate(Plater* plater)
     return plater ? plater->get_partplate_list().get_selected_plate() : nullptr;
 }
 
-// Explicit custom alternatives are safe to offer only for the same model,
-// local host/port and build volume. Never replace a connected custom machine
-// with a stock profile just because its nozzle diameter matches.
-inline bool custom_nozzle_variant_peer(const Preset& current, const Preset& candidate)
-{
-    if (current.is_system || candidate.is_system || candidate.is_external ||
-        candidate.is_default || candidate.printer_technology() != ptFFF)
-        return false;
-    const auto string_value = [](const DynamicPrintConfig& cfg, const char* key) {
-        const auto* option = cfg.option<ConfigOptionString>(key);
-        return option ? option->value : std::string{};
-    };
-    const auto model = string_value(current.config, "printer_model");
-    if (model.empty() || model != string_value(candidate.config, "printer_model") ||
-        string_value(current.config, "print_host") != string_value(candidate.config, "print_host") ||
-        string_value(current.config, "printhost_port") != string_value(candidate.config, "printhost_port"))
-        return false;
-    for (const char* key : {"printable_area", "printable_height"}) {
-        const auto* a = current.config.option(key);
-        const auto* b = candidate.config.option(key);
-        if (!a || !b || !(*a == *b)) return false;
-    }
-    return true;
-}
-
 // Preserve the project printer when a workspace starts using plate printers.
 // Prepare all copies before changing any plate so allocation errors cannot
 // leave half of a row following a different printer.

@@ -2,7 +2,7 @@ name: MPW 15 Linux x86-64 regression QA
 on:
   push:
     branches:
-      - qa/mpw15-linux-x86_64-20261229
+      - qa/mpw15-nozzle-hotfix-20261230
   workflow_dispatch:
 
 permissions:
