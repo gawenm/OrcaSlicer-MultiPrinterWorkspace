@@ -9571,3 +9571,106 @@ TEST_CASE("A custom single nozzle resolves its actual system family without losi
     CHECK_FALSE(is_compatible_with_printer(bundle.prints.get_preset_with_vendor_profile(
         *bundle.prints.find_preset("Standard 0.6", false, true)), printer));
 }
+
+TEST_CASE("Imported local machines resolve nozzle peers before restart", "[Preset][Regression]")
+{
+    ScopedPresetDataDir data;
+    PresetBundle bundle;
+    const auto install = [](PresetBundle& target, const std::string& name, double diameter,
+                            const std::string& variant, const std::string& id, double min, double max) {
+        auto config = target.printers.default_preset().config;
+        config.opt_string("printer_model", true) = "QA Evil Ender";
+        config.opt_string("printer_variant", true) = variant;
+        config.opt_string("default_print_profile", true) = "Standard " + variant;
+        config.set_key_value("nozzle_diameter", new ConfigOptionFloats{diameter});
+        config.set_key_value("min_layer_height", new ConfigOptionFloats{min});
+        config.set_key_value("max_layer_height", new ConfigOptionFloats{max});
+        auto& preset = target.printers.load_preset("", name, std::move(config), false);
+        preset.is_system = true;
+        preset.setting_id = id;
+    };
+    const auto install_system = [&](PresetBundle& target) {
+        install(target, "QA System 04", 0.4, "0.4", "qa-base-04", 0.08, 0.28);
+        install(target, "QA System 06", 0.6, "0.6", "qa-base-06", 0.12, 0.42);
+    };
+    install_system(bundle);
+    const auto base = bundle.printers.find_preset("QA System 04", false, true)->config;
+    const auto incoming = data.tmp.path() / "incoming";
+    fs::create_directories(incoming);
+    const auto write_machine = [&](const std::string& name, double diameter) {
+        auto config = base;
+        config.opt_string("printer_settings_id", true) = name;
+        config.opt_string("print_host", true) = "http://test.invalid:8088";
+        config.opt_string("machine_start_gcode", true) = "PRINT_START CUSTOM=1";
+        config.set_key_value("nozzle_diameter", new ConfigOptionFloats{diameter});
+        const auto path = incoming / (name + ".json");
+        write_preset_with_inherits(config, path, name, "QA System 04");
+        return path;
+    };
+    const auto source04 = write_machine("QA Evil 04", 0.4);
+    const auto source06 = write_machine("QA Evil 06", 0.6);
+    const auto read_bytes = [](const fs::path& path) {
+        std::ifstream in(path.string(), std::ios::binary);
+        REQUIRE(in.good());
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string original06 = read_bytes(source06);
+    AppConfig app_config;
+    std::vector<std::string> files{source04.string(), source06.string()};
+    bundle.import_presets(files, [](std::string const&) { return 1; },
+                          ForwardCompatibilitySubstitutionRule::Disable, app_config);
+    REQUIRE(files.size() == 2);
+    const auto* p04 = bundle.printers.find_preset("QA Evil 04", false, true);
+    const auto* p06 = bundle.printers.find_preset("QA Evil 06", false, true);
+    REQUIRE(p04 != nullptr);
+    REQUIRE(p06 != nullptr);
+    CHECK_FALSE(p04->is_external);
+    CHECK_FALSE(p06->is_external);
+    CHECK(p04->inherits() == "QA System 04");
+    CHECK(p06->inherits() == "QA System 06");
+    CHECK(p06->base_id == "qa-base-06");
+    CHECK(p06->config.opt_string("printer_variant") == "0.6");
+    CHECK(p06->config.opt_string("default_print_profile") == "Standard 0.6");
+    check_double_vector(p06->config.option<ConfigOptionFloats>("nozzle_diameter")->values, {0.6});
+    check_double_vector(p06->config.option<ConfigOptionFloats>("min_layer_height")->values, {0.12});
+    check_double_vector(p06->config.option<ConfigOptionFloats>("max_layer_height")->values, {0.42});
+    CHECK(p06->config.opt_string("print_host") == "http://test.invalid:8088");
+    CHECK(p06->config.opt_string("machine_start_gcode") == "PRINT_START CUSTOM=1");
+    CHECK(read_bytes(source06) == original06);
+    const fs::path installed(p06->file);
+    REQUIRE(fs::exists(installed));
+    CHECK_FALSE(fs::equivalent(installed, source06));
+    const std::string saved = read_bytes(installed);
+    CHECK(nlohmann::json::parse(saved).at("inherits") == "QA System 06");
+    fs::path info(installed);
+    info.replace_extension(".info");
+    CHECK_THAT(read_bytes(info), Catch::Matchers::ContainsSubstring("base_id = qa-base-06"));
+
+    // Declining an overwrite neither rewrites the local corrected profile nor
+    // changes the incoming file.
+    std::vector<std::string> declined{source06.string()};
+    bundle.import_presets(declined, [](std::string const&) { return 2; },
+                          ForwardCompatibilitySubstitutionRule::Disable, app_config);
+    CHECK(declined.empty());
+    CHECK(read_bytes(installed) == saved);
+    CHECK(read_bytes(source06) == original06);
+
+    // Reopening from disk is no longer what makes the imported profile work.
+    PresetBundle reopened;
+    install_system(reopened);
+    PresetsConfigSubstitutions substitutions;
+    reopened.printers.load_presets((data.tmp.path() / PRESET_USER_DIR / DEFAULT_USER_FOLDER_NAME).string(),
+        PRESET_PRINTER_NAME, substitutions, ForwardCompatibilitySubstitutionRule::Disable);
+    const auto* loaded = reopened.printers.find_preset("QA Evil 06", false, true);
+    REQUIRE(loaded != nullptr);
+    CHECK(loaded->inherits() == "QA System 06");
+    CHECK(loaded->config.opt_string("printer_variant") == "0.6");
+    check_double_vector(loaded->config.option<ConfigOptionFloats>("nozzle_diameter")->values, {0.6});
+
+    // Embedded/project and managed bundle profiles are not installed user presets.
+    Preset project_profile = *loaded;
+    project_profile.is_project_embedded = true;
+    Preset::inherits(project_profile.config) = "QA System 04";
+    project_profile.config.opt_string("printer_variant", true) = "0.4";
+    CHECK_FALSE(reopened.printers.normalize_printer_nozzle_family(project_profile));
+}

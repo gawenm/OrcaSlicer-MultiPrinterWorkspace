@@ -2581,6 +2581,9 @@ PresetsConfigSubstitutions PresetBundle::import_presets(std::vector<std::string>
             if (ec) BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " remove directory failed: " << ec.message();
         }
     }
+    // Installed imports participate in the same resolved catalog as startup-loaded presets.
+    if (!result.empty())
+        this->normalize_compatible_presets();
     bundles.UnpauseRead();
     files = result;
     return substitutions;
@@ -2717,6 +2720,21 @@ bool PresetBundle::import_json_presets(PresetsConfigSubstitutions &            s
                 BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " Failed to save preset " << preset_name << " to bundle directory";
                 return false;
             }
+        } else if (collection == &printers && preset.is_user()) {
+            // A standalone imported machine becomes an installed local preset
+            // after persistence succeeds; do not promote project-embedded or
+            // managed bundle presets, or an unsuccessful write.
+            Preset installed = preset;
+            installed.is_external = false;
+            if (collection->normalize_printer_nozzle_family(installed)) {
+                // Serialize the changed family against its actual system parent
+                // and keep the cloud inheritance metadata consistent.
+                inherit_preset = collection->find_preset(installed.inherits(), false, true);
+                installed.base_id = inherit_preset ? inherit_preset->setting_id : std::string{};
+            }
+            if (!installed.save(inherit_preset ? &inherit_preset->config : nullptr))
+                return false;
+            preset = std::move(installed);
         } else {
             preset.save(inherit_preset ? &inherit_preset->config : nullptr);
         }
