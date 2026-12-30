@@ -1,0 +1,67 @@
+name: MPW 15 Linux test-fixture and catalog verification
+on:
+  push:
+    branches:
+      - qa/mpw15-test-repairs-20261230
+    paths:
+      - '.github/workflows/mpw15_test_repairs.yml'
+      - 'tests/fff_print/test_skirt_brim.cpp'
+      - 'tests/data/command_catalog.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  checks: write
+concurrency:
+  group: mpw15-test-repairs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_linux:
+    name: Build Linux test-only repair (no deployment)
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+      arch: ""
+      build-deps-only: false
+  verify_original_failures:
+    name: Explicitly replay the five original regressions
+    needs: build_linux
+    if: ${{ !cancelled() && needs.build_linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/apt-install-deps
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ github.sha }}-tests-linux-x86_64
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~4.3.0"
+      - name: Re-run all five original assertions with exact selection
+        shell: bash
+        run: |
+          set -eu
+          tar -xf build_tests.tar
+          regex='^(the checked-in command reference matches the catalog|Mouse ears stay on the same corners when the object rotates|Scenario: Brim has the configured number of loops|Scenario: Skirt and brim generation|Outer-only brim ears stay out of model holes)$'
+          ctest --test-dir build/tests -C Release -N -R "$regex" | tee repaired-selection.txt
+          grep -q 'Total Tests: 5' repaired-selection.txt
+          ctest --test-dir build/tests -C Release -R "$regex" --no-tests=error --output-on-failure --output-junit "$GITHUB_WORKSPACE/repaired-results.xml"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: repaired-five-regressions
+          path: |
+            repaired-results.xml
+            repaired-selection.txt
+            build/tests/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+  unit_tests_linux:
+    name: Linux x86-64 / Full Unit Tests
+    needs: [build_linux, verify_original_failures]
+    if: ${{ !cancelled() && needs.build_linux.result == 'success' }}
+    uses: ./.github/workflows/unit_tests.yml
+    with:
+      os: ubuntu-24.04
+      artifact: ${{ github.sha }}-tests-linux-x86_64
