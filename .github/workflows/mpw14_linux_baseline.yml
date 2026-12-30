@@ -1,0 +1,58 @@
+name: MPW 14 Linux baseline (five regression failures)
+on:
+  push:
+    branches:
+      - qa/mpw14-linux-baseline-20261230
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  checks: write
+
+concurrency:
+  group: mpw14-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_linux:
+    name: Build exact MPW14 x86-64 baseline
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+      arch: ""
+      build-deps-only: false
+
+  targeted_baseline:
+    name: Baseline comparison of five failed tests
+    needs: build_linux
+    if: ${{ !cancelled() && needs.build_linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/apt-install-deps
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ github.sha }}-tests-linux-x86_64
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~4.3.0"
+      - name: Replay exactly the five candidate failures
+        shell: bash
+        run: |
+          set -eu
+          tar -xf build_tests.tar
+          regex='^(the checked-in command reference matches the catalog|Mouse ears stay on the same corners when the object rotates|Scenario: Brim has the configured number of loops|Scenario: Skirt and brim generation|Outer-only brim ears stay out of model holes)$'
+          ctest --test-dir build/tests -C Release -N -R "$regex" | tee baseline-selection.txt
+          grep -q 'Total Tests: 5' baseline-selection.txt
+          ctest --test-dir build/tests -C Release -R "$regex" --no-tests=error --output-on-failure --output-junit "$GITHUB_WORKSPACE/baseline-results.xml"
+      - name: Preserve comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: baseline-five-regressions
+          path: |
+            baseline-results.xml
+            baseline-selection.txt
+            build/tests/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
