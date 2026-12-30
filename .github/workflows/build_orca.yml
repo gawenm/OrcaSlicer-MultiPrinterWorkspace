@@ -242,16 +242,16 @@ jobs:
         working-directory: ${{ github.workspace }}
         # Existing arm64 tests, plus the isolated MPW #15 Intel regression candidate.
         env:
-          ORCA_TESTS_BUILD_ONLY: ${{ (inputs.arch == 'arm64' || github.ref == 'refs/heads/build/mpw15-macos-20261229') && '1' || '' }}
+          ORCA_TESTS_BUILD_ONLY: ${{ (inputs.arch == 'arm64' || (github.ref == 'refs/heads/build/mpw15-macos-20261229' || github.ref == 'refs/heads/qa/mpw16-macos-26-intel-20261230')) && '1' || '' }}
         run: |
-          ./build_release_macos.sh -s -n -x ${{ !vars.SELF_HOSTED && '-j 3' || '' }} -a ${{ inputs.arch }} -t 10.15 ${{ (inputs.arch == 'arm64' || github.ref == 'refs/heads/build/mpw15-macos-20261229') && '-T' || '' }}
+          ./build_release_macos.sh -s -n -x ${{ !vars.SELF_HOSTED && '-j 3' || '' }} -a ${{ inputs.arch }} -t 10.15 ${{ (inputs.arch == 'arm64' || (github.ref == 'refs/heads/build/mpw15-macos-20261229' || github.ref == 'refs/heads/qa/mpw16-macos-26-intel-20261230')) && '-T' || '' }}
 
-      - name: Run MPW #15 Intel regressions
-        if: runner.os == 'macOS' && !inputs.macos-combine-only && inputs.arch == 'x86_64' && github.ref == 'refs/heads/build/mpw15-macos-20261229'
+      - name: Run MPW Intel regressions
+        if: runner.os == 'macOS' && !inputs.macos-combine-only && inputs.arch == 'x86_64' && (github.ref == 'refs/heads/build/mpw15-macos-20261229' || github.ref == 'refs/heads/qa/mpw16-macos-26-intel-20261230')
         working-directory: ${{ github.workspace }}
         run: |
           ctest --test-dir build/x86_64/tests -C Release --no-tests=error --output-on-failure \
-            -R 'A custom single nozzle resolves|Changing a nozzle preserves|A single filament can be indexed|Custom nozzle alternatives retain|Imported local machines resolve nozzle peers before restart'
+            -R 'A custom single nozzle resolves|Changing a nozzle preserves|A single filament can be indexed|Custom nozzle alternatives retain|Imported local machines resolve nozzle peers before restart|Nozzle picker refuses an unavailable exact variant|A missing custom nozzle variant is prepared without replacing its machine'
 
       - name: Pack unit tests mac
         if: runner.os == 'macOS' && !inputs.macos-combine-only && inputs.arch == 'arm64'

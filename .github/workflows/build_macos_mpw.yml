@@ -4,7 +4,7 @@ name: Build macOS
 # Intel-only MPW #15 candidate, standalone archive; no release or ARM packaging.
 on:
   push:
-    branches: [build/mpw15-macos-20261229]
+    branches: [build/mpw15-macos-20261229, qa/mpw16-macos-26-intel-20261230]
   workflow_dispatch:
     inputs:
       build-deps-only:
@@ -30,7 +30,7 @@ jobs:
         arch: [x86_64]
     uses: ./.github/workflows/build_check_cache.yml
     with:
-      os: macos-15-intel
+      os: macos-26-intel
       arch: ${{ matrix.arch }}
       build-deps-only: ${{ inputs.build-deps-only || false }}
     secrets: inherit
