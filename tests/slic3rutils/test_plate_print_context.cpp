@@ -297,4 +297,23 @@ TEST_CASE("Custom nozzle alternatives retain the local machine identity", "[plat
     alternative = current;
     alternative.config.set("printable_height", 999.);
     CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+    // Bambu direct networking and BKBuddy can have the same blank host.
+    current.config.opt_string("print_host", true) = "";
+    current.config.opt_string("printer_agent", true) = "bkbuddy-connect";
+    alternative = current;
+    alternative.config.opt_string("printer_agent", true) = "";
+    CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+    alternative = current;
+    alternative.config.opt_string("printhost_apikey", true) = "synthetic-other-key";
+    CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+    alternative = current;
+    alternative.config.set_key_value("printer_connection_mode",
+        new ConfigOptionEnum<PrinterConnectionMode>(PrinterConnectionMode::PrintHost));
+    CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+    alternative = current;
+    alternative.config.opt_string("print_host_webui", true) = "http://other.invalid";
+    CHECK_FALSE(custom_nozzle_variant_peer(current, alternative));
+    alternative = current;
+    alternative.config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.6});
+    CHECK(custom_nozzle_variant_peer(current, alternative));
 }

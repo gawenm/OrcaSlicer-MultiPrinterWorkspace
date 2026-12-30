@@ -968,10 +968,20 @@ bool custom_nozzle_variant_peer(const Preset& current, const Preset& candidate)
         candidate.is_default || candidate.printer_technology() != ptFFF)
         return false;
     const auto model = mpw_config_string(current.config, "printer_model");
-    if (model.empty() || model != mpw_config_string(candidate.config, "printer_model") ||
-        mpw_config_string(current.config, "print_host") != mpw_config_string(candidate.config, "print_host") ||
-        mpw_config_string(current.config, "printhost_port") != mpw_config_string(candidate.config, "printhost_port"))
+    if (model.empty() || model != mpw_config_string(candidate.config, "printer_model"))
         return false;
+    // A Bambu agent, BKBuddy agent and a direct print host may have identical
+    // geometry and empty host strings. Never offer an alternate that changes
+    // connection mode, destination, authentication, or transport. Compare
+    // values only; never log local connection details.
+    for (const char* key : {"printer_connection_mode", "printer_agent", "bbl_use_printhost", "host_type",
+                            "print_host", "print_host_webui", "printhost_port", "printhost_apikey",
+                            "flashforge_serial_number", "printhost_cafile", "printhost_authorization_type",
+                            "printhost_user", "printhost_password", "printhost_ssl_ignore_revoke", "use_3mf"}) {
+        const auto* a = current.config.option(key);
+        const auto* b = candidate.config.option(key);
+        if ((a == nullptr) != (b == nullptr) || (a && b && !(*a == *b))) return false;
+    }
     for (const char* key : {"printable_area", "printable_height"}) {
         const auto* a = current.config.option(key);
         const auto* b = candidate.config.option(key);
@@ -1085,8 +1095,14 @@ std::optional<Preset> PresetCollection::make_custom_nozzle_variant(const Preset&
         const auto* cv = dynamic_cast<const ConfigOptionVectorBase*>(c);
         return !av || !cv || av->size() == cv->size();
     };
+    // The vendor's compatible-machine list and start/end templates can be
+    // nozzle-specific (notably P1S). Rebase only exact inherited values;
+    // custom G-code and every explicitly edited setting remain intact.
     for (const char* key : {"default_filament_profile", "extruder_variant_list",
-                            "nozzle_height", "default_nozzle_volume_type"})
+                            "nozzle_height", "default_nozzle_volume_type",
+                            "upward_compatible_machine", "machine_start_gcode",
+                            "machine_end_gcode", "before_layer_change_gcode",
+                            "layer_change_gcode", "change_filament_gcode"})
         if (!inherit_variant_key(key)) return std::nullopt;
     for (const auto& key : printer_options_with_variant_1)
         if (!inherit_variant_key(key)) return std::nullopt;

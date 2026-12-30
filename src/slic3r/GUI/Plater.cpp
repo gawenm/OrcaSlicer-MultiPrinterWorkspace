@@ -3148,7 +3148,15 @@ Sidebar::Sidebar(Plater *parent)
                                     return;
                                 }
                                 // Do not overwrite any preset. New local copies get a unique name.
-                                const std::string base = original + " [" + create + " mm]";
+                                // Avoid accumulating suffixes when creating a third size from
+                                // an already-generated preset. Strip only the exact old variant
+                                // suffix, leaving arbitrary user labels and revision names alone.
+                                std::string stem = original;
+                                const std::string old_suffix = " [" + source->config.opt_string("printer_variant") + " mm]";
+                                if (stem.size() > old_suffix.size() &&
+                                    stem.compare(stem.size() - old_suffix.size(), old_suffix.size(), old_suffix) == 0)
+                                    stem.erase(stem.size() - old_suffix.size());
+                                const std::string base = stem + " [" + create + " mm]";
                                 target = base;
                                 for (int i = 2; printers.find_preset(target, false, true); ++i)
                                     target = base + " (" + std::to_string(i) + ")";
@@ -3156,6 +3164,13 @@ Sidebar::Sidebar(Plater *parent)
                                     wxString::Format(_L("Create %s using your current printer settings? Confirm the matching nozzle is installed and review the new process before printing."), from_u8(target)),
                                     _L("Create nozzle variant"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION);
                                 if (dlg.ShowModal() != wxID_YES || !still_selected()) {
+                                    refresh_plate_presets(true);
+                                    return;
+                                }
+                                // Match the normal preset-save workflow: a missing plugin
+                                // resolver must never silently drop an agent's manifest reference.
+                                if (!confirm_save_with_unresolved_plugins(p->plater, draft->config, SaveSubject::Preset) ||
+                                    !still_selected()) {
                                     refresh_plate_presets(true);
                                     return;
                                 }
@@ -4569,7 +4584,11 @@ void Sidebar::refresh_printer_controls(PresetBundle& bundle, const DynamicPrintC
             p->plate_nozzle_presets.emplace_back();
             std::map<std::string, std::vector<const Preset*>> alternatives;
             for (const auto& candidate : bundle.printers) {
-                if (candidate.name == current_name || candidate.is_default || candidate.is_external ||
+                // A missing installed plate preset is not a system preset.
+                // Keep its saved selection until the user explicitly reassigns
+                // an installed printer, rather than offering an unrelated route.
+                if ((plate_config && (!current_preset || current_preset->name != current_name)) ||
+                    candidate.name == current_name || candidate.is_default || candidate.is_external ||
                     !candidate.is_visible || candidate.printer_technology() != ptFFF ||
                     printer_model.empty() || candidate.config.opt_string("printer_model") != printer_model)
                     continue;

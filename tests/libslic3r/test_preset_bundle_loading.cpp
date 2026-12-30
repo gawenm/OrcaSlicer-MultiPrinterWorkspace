@@ -9701,6 +9701,9 @@ TEST_CASE("A missing custom nozzle variant is prepared without replacing its mac
         config.opt_string("printer_model", true) = "QA Belt";
         config.opt_string("printer_variant", true) = variant;
         config.opt_string("default_print_profile", true) = "Standard " + variant;
+        config.opt_string("machine_start_gcode", true) = "SYSTEM_START " + variant;
+        config.opt_string("machine_end_gcode", true) = "SYSTEM_END " + variant;
+        config.set_key_value("upward_compatible_machine", new ConfigOptionStrings{"Related printer " + variant});
         config.set_key_value("nozzle_diameter", new ConfigOptionFloats{diameter});
         config.set_key_value("min_layer_height", new ConfigOptionFloats{min});
         config.set_key_value("max_layer_height", new ConfigOptionFloats{max});
@@ -9727,6 +9730,10 @@ TEST_CASE("A missing custom nozzle variant is prepared without replacing its mac
     CHECK(draft->config.opt_string("default_print_profile") == "Standard 0.6");
     CHECK(draft->config.opt_string("print_host") == "http://test.invalid:8088");
     CHECK(draft->config.opt_string("machine_start_gcode") == "PRINT_START CUSTOM=1");
+    CHECK(draft->config.opt_string("machine_end_gcode") == "SYSTEM_END 0.6");
+    REQUIRE(draft->config.option<ConfigOptionStrings>("upward_compatible_machine") != nullptr);
+    CHECK(draft->config.option<ConfigOptionStrings>("upward_compatible_machine")->values ==
+          std::vector<std::string>{"Related printer 0.6"});
     CHECK(*draft->config.option("printable_area") == *source.config.option("printable_area"));
     CHECK(*draft->config.option("printable_height") == *source.config.option("printable_height"));
     check_double_vector(draft->config.option<ConfigOptionFloats>("nozzle_diameter")->values, {.6});
