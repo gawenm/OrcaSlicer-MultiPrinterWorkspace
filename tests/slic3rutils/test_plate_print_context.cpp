@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "libslic3r/Config.hpp"
+#include "libslic3r/NozzleVariantChoice.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -316,4 +317,24 @@ TEST_CASE("Custom nozzle alternatives retain the local machine identity", "[plat
     alternative = current;
     alternative.config.set_key_value("nozzle_diameter", new ConfigOptionFloats{0.6});
     CHECK(custom_nozzle_variant_peer(current, alternative));
+}
+
+TEST_CASE("Nozzle choices prefer the matching saved revision without guessing other presets", "[PlatePrinterProfile]")
+{
+    CHECK(preferred_nozzle_variant_peer("Evil-Ender-(0.4-hardened-steel)-3.4", "0.4", "0.6",
+        {"Evil-Ender-(0.6-hardened-steel)-3.3", "Evil-Ender-(0.6-hardened-steel)-3.4", "Other test preset"})
+        == "Evil-Ender-(0.6-hardened-steel)-3.4");
+    CHECK(preferred_nozzle_variant_peer("My-P1S", "0.4", "0.6",
+        {"My-P1S [0.6 mm]", "Other P1S"} ) == "My-P1S [0.6 mm]");
+    CHECK(preferred_nozzle_variant_peer("My-P1S [0.6 mm]", "0.6", "0.4",
+        {"My-P1S", "Other P1S"}) == "My-P1S");
+    CHECK(preferred_nozzle_variant_peer("My-P1S [0.6 mm]", "0.6", "0.8",
+        {"My-P1S [0.8 mm]", "Other P1S"}) == "My-P1S [0.8 mm]");
+    CHECK(preferred_nozzle_variant_peer("My-P1S", "0.4", "0.6",
+        {"Profile A", "Profile B"}).empty());
+    CHECK(preferred_nozzle_variant_peer("My-P1S [0.6 mm]", "0.6", "0.4",
+        {"My-P1S", "My-P1S [0.4 mm]"}).empty());
+    CHECK(preferred_nozzle_variant_peer("Revision 10.4", "0.4", "0.6",
+        {"Revision 10.6", "Other"}).empty());
+    CHECK(preferred_nozzle_variant_peer("My-P1S", "0.4", "0.6", {"Only peer"}) == "Only peer");
 }
