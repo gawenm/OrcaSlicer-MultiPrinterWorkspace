@@ -4,7 +4,7 @@ name: Build macOS
 # Intel-only MPW #15 candidate, standalone archive; no release or ARM packaging.
 on:
   push:
-    branches: [build/mpw15-macos-20261229, qa/mpw16-macos-26-intel-20261230, qa/mpw17-nozzle-single-row-20261231]
+    branches: [build/mpw15-macos-20261229, qa/mpw16-macos-26-intel-20261230, qa/mpw17-nozzle-single-row-20261231, qa/mpw18-mac-click-recovery-20270101]
   workflow_dispatch:
     inputs:
       build-deps-only:

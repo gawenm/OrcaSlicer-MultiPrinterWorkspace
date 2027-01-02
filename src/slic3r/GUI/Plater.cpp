@@ -2928,12 +2928,15 @@ Sidebar::Sidebar(Plater *parent)
         });
 
         p->m_printer_setting = new ScalableButton(p->m_panel_printer_title, wxID_ANY, "settings");
-        p->m_printer_setting->Bind(wxEVT_BUTTON, [](wxCommandEvent &e) {
-            // p->editing_filament = -1;
-            // wxGetApp().params_dialog()->Popup();
-            // wxGetApp().get_tab(Preset::TYPE_FILAMENT)->restore_last_select_item();
-            wxGetApp().run_wizard(RunReason::RR_USER, StartPage::SP_PRINTERS);
-            });
+        p->m_printer_setting->SetToolTip(_L("Add or remove printers"));
+        p->m_printer_setting->SetName("manage_printers");
+        // Keep the native target comfortably clickable without enlarging the icon.
+        p->m_printer_setting->SetMinSize(FromDIP(wxSize(26, 26)));
+        p->m_printer_setting->Bind(wxEVT_BUTTON, [](wxCommandEvent &) {
+            // Opening a modal WebKit wizard while Cocoa is still dispatching a
+            // native mouse-up can disrupt the next click. Defer like preset selection.
+            wxGetApp().CallAfter([] { wxGetApp().run_wizard(RunReason::RR_USER, StartPage::SP_PRINTERS); });
+        });
 
         wxBoxSizer* h_sizer_title = new wxBoxSizer(wxHORIZONTAL);
         h_sizer_title->Add(p->m_printer_icon, 0, wxALIGN_CENTRE | wxLEFT, FromDIP(SidebarProps::TitlebarMargin()));

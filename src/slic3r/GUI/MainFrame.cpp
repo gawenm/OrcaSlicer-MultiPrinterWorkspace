@@ -3080,6 +3080,9 @@ wxMenu* MainFrame::generate_help_menu()
         [](wxCommandEvent&) { wxGetApp().keyboard_shortcuts(ShortcutContext::Global); });
     // Show Beginner's Tutorial
     append_menu_item(helpMenu, wxID_ANY, _L("Setup Wizard"), _L("Setup Wizard"), [](wxCommandEvent &) {wxGetApp().ShowUserGuide();});
+    append_menu_item(helpMenu, wxID_ANY, _L("Manage Printers"), _L("Add or remove printers"), [](wxCommandEvent &) {
+        wxGetApp().CallAfter([] { wxGetApp().run_wizard(RunReason::RR_USER, StartPage::SP_PRINTERS); });
+    });
 
     helpMenu->AppendSeparator();
 

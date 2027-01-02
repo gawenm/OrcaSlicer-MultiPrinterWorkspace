@@ -4812,6 +4812,27 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
     if (!m_initialized || m_benchmarking)
         return;
 
+#ifdef __WXMAC__
+    // A Cocoa mouse-up may be lost when a modal/window change interrupts a
+    // canvas gesture. A stale wx capture then eats clicks meant for the sidebar.
+    // Recover only when this canvas owns capture and neither a physical nor
+    // an automation-held mouse button remains down. Never synthesize a click.
+    if (has_mouse_capture()) {
+        const auto state = Slic3r::GUI::get_mouse_state();
+        if (!state.LeftIsDown() && !state.MiddleIsDown() && !state.RightIsDown() &&
+            !state.Aux1IsDown() && !state.Aux2IsDown()) {
+            if (GImGui != nullptr) {
+                ImGui::ClearActiveID();
+                for (bool& down : ImGui::GetIO().MouseDown)
+                    down = false;
+            }
+            m_navigator_dragging = false;
+            mouse_up_cleanup();
+            BOOST_LOG_TRIVIAL(debug) << "Recovered stale macOS canvas mouse capture";
+        }
+    }
+#endif
+
     // Toolbar states, notifications and ImGui's own layout settling only touch the overlay.
     m_overlay_dirty |= m_main_toolbar.update_items_state();
     //BBS: GUI refactor: GLToolbar
