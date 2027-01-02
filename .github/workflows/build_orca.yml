@@ -311,7 +311,7 @@ jobs:
         if: runner.os == 'macOS' && github.ref == 'refs/heads/qa/mpw19-belt-bed-intel' && !inputs.macos-combine-only
         run: |
           exe=build/x86_64/OrcaSlicer/OrcaSlicer.app/Contents/MacOS/OrcaSlicer
-          lipo -verify_arch x86_64 "$exe"
+          lipo "$exe" -verify_arch x86_64
           shasum -a 256 "$exe"
 
       - name: Upload macOS app bundle ${{ inputs.arch }}
