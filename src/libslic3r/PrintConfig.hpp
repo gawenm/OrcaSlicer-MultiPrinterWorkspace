@@ -546,8 +546,15 @@ enum BedType {
     btPTE,
     btPCT,
     btSuperTack,
+    btBelt,
     btCount
 };
+
+inline bool belt_bed_enabled(const ConfigOptionResolver& printer)
+{
+    const auto* belt = printer.option<ConfigOptionBool>("belt_printer");
+    return belt && belt->value;
+}
 
 enum class ExtruderOnlyAreaType:unsigned char {
     btNoArea= 0,
@@ -737,6 +744,8 @@ static std::string bed_type_to_gcode_string(const BedType type)
     std::string type_str;
 
     switch (type) {
+    case btBelt:
+        return "belt_bed";
     case btSuperTack:
         type_str = "supertack_plate";
         break;
@@ -765,6 +774,8 @@ static std::string bed_type_to_gcode_string(const BedType type)
 
 static std::string get_bed_temp_key(const BedType type)
 {
+    if (type == btBelt)
+        return "belt_bed_temp";
     if (type == btSuperTack)
         return "supertack_plate_temp";
 
@@ -788,6 +799,8 @@ static std::string get_bed_temp_key(const BedType type)
 
 static std::string get_bed_temp_1st_layer_key(const BedType type)
 {
+    if (type == btBelt)
+        return "belt_bed_temp_initial_layer";
     if (type == btSuperTack)
         return "supertack_plate_temp_initial_layer";
 
@@ -2058,10 +2071,12 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionInts,               cool_plate_temp))
     ((ConfigOptionInts,               textured_cool_plate_temp))
     ((ConfigOptionInts,               supertack_plate_temp))
+    ((ConfigOptionInts,               belt_bed_temp))
     ((ConfigOptionInts,               eng_plate_temp))
     ((ConfigOptionInts,               hot_plate_temp)) // hot is short for high temperature
     ((ConfigOptionInts,               textured_plate_temp))
     ((ConfigOptionInts,               supertack_plate_temp_initial_layer))
+    ((ConfigOptionInts,               belt_bed_temp_initial_layer))
     ((ConfigOptionInts,               cool_plate_temp_initial_layer))
     ((ConfigOptionInts,               textured_cool_plate_temp_initial_layer))
     ((ConfigOptionInts,               eng_plate_temp_initial_layer))

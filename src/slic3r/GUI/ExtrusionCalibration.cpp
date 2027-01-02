@@ -124,12 +124,13 @@ void ExtrusionCalibration::create()
 
     // get bed type
     const ConfigOptionDef* bed_type_def = print_config_def.get("curr_bed_type");
-    if (bed_type_def && bed_type_def->enum_keys_map) {
-        for (auto item : *bed_type_def->enum_keys_map) {
-            if (item.first == "Default Plate")
-                continue;
-            m_comboBox_bed_type->AppendString(_L(item.first));
-        }
+    if (bed_type_def) {
+        const auto* bundle = wxGetApp().preset_bundle;
+        const bool belt = bundle && belt_bed_enabled(bundle->printers.get_edited_preset().config);
+        // Selection indices below follow BedType order, excluding btDefault.
+        for (size_t i = 0; i < bed_type_def->enum_labels.size(); ++i)
+            if (BedType(i + 1) != btBelt || belt)
+                m_comboBox_bed_type->AppendString(_L(bed_type_def->enum_labels[i]));
     }
 
     step_1_sizer->Add(select_sizer, 0, wxEXPAND);

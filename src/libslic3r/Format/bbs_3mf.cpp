@@ -436,7 +436,8 @@ bool PlatePrinterProfile::can_keep_bed_type(const PlatePrinterProfile& previous)
     const auto* old_model = previous.config.option<ConfigOptionString>("printer_model");
     const auto* multiple = config.option<ConfigOptionBool>("support_multi_bed_types");
     return model && old_model && !model->value.empty() && model->value == old_model->value &&
-           (is_bambu || (multiple && multiple->value));
+           belt_bed_enabled(config) == belt_bed_enabled(previous.config) &&
+           (is_bambu || belt_bed_enabled(config) || (multiple && multiple->value));
 }
 
 void PlatePrinterProfile::remove_local_settings()

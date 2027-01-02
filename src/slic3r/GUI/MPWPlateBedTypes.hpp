@@ -19,7 +19,7 @@ inline std::vector<BedType> supported_plate_bed_types(const PartPlate& plate, Pr
     const bool assigned = profile.assigned();
     const auto& printer = assigned ? profile.config : bundle.printers.get_edited_preset().config;
     const auto* multi = printer.option<ConfigOptionBool>("support_multi_bed_types");
-    if (!(assigned ? profile.is_bambu : bundle.is_bbl_vendor()) && !(multi && multi->value))
+    if (!(assigned ? profile.is_bambu : bundle.is_bbl_vendor()) && !belt_bed_enabled(printer) && !(multi && multi->value))
         return {};
 
     const VendorProfile::PrinterModel* model = assigned ? nullptr : project_model;
@@ -39,7 +39,9 @@ inline std::vector<BedType> supported_plate_bed_types(const PartPlate& plate, Pr
     std::vector<BedType> out;
     const auto& labels = print_config_def.get("curr_bed_type")->enum_labels;
     for (size_t i = 0; i < labels.size(); ++i) {
-        if (model && std::find(model->not_support_bed_types.begin(), model->not_support_bed_types.end(), labels[i])
+        if (BedType(i + 1) == btBelt && !belt_bed_enabled(printer))
+        continue;
+    if (model && std::find(model->not_support_bed_types.begin(), model->not_support_bed_types.end(), labels[i])
                          != model->not_support_bed_types.end())
             continue;
         out.emplace_back(BedType(i + 1));

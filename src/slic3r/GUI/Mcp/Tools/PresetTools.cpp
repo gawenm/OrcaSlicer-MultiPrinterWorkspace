@@ -398,7 +398,7 @@ std::vector<std::string> project_offered(const std::string& key)
     std::vector<std::string>  out;
     if (key == "curr_bed_type") {
         // The sidebar shows its plate type selector for these printers only (Sidebar::update_all_preset_comboboxes()).
-        if (bundle.is_bbl_vendor() || printer.opt_bool("support_multi_bed_types"))
+        if (bundle.is_bbl_vendor() || printer.opt_bool("support_multi_bed_types") || belt_bed_enabled(printer))
             for (const BedType type : ui_plater().sidebar().get_cur_combox_bed_types())
                 out.push_back(print_config_def.get(key)->enum_values[std::size_t(type) - 1]);
     } else if (key == "prime_volume_mode") {

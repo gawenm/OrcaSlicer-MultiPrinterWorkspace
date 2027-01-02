@@ -919,6 +919,8 @@ void CalibrationPresetPage::init_selection_values()
         int bed_type_value = 0;
         for (auto item : bed_type_def->enum_labels) {
             bed_type_value++;
+            if (bed_type_value == btBelt && (!cur_printer_preset || !belt_bed_enabled(cur_printer_preset->config)))
+                continue;
             if (cur_printer_preset) {
                 const VendorProfile::PrinterModel *pm = PresetUtils::system_printer_model(*cur_printer_preset);
                 if (pm) {
@@ -1659,7 +1661,8 @@ void CalibrationPresetPage::update_plate_type_collection(CalibrationMethod metho
     const ConfigOptionDef* bed_type_def = print_config_def.get("curr_bed_type");
     if (bed_type_def && bed_type_def->enum_keys_map) {
         for (int i = 0; i < bed_type_def->enum_labels.size(); i++) {
-            m_comboBox_bed_type->AppendString(_L(bed_type_def->enum_labels[i]));
+            if (BedType(i + 1) != btBelt || belt_bed_enabled(wxGetApp().preset_bundle->printers.get_edited_preset().config))
+                m_comboBox_bed_type->AppendString(_L(bed_type_def->enum_labels[i]));
         }
         m_comboBox_bed_type->SetSelection(0);
     }

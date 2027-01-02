@@ -1168,7 +1168,7 @@ void Sidebar::priv::layout_printer(bool isBBL, bool isDual, const DynamicPrintCo
     const bool bambu = plate_config ? is_bambu : preset_bundle.is_bbl_vendor();
     // Orca: we use preset_bundle.is_bbl_vendor() instead of isBBL to determine if the plate type combo box should be shown
     // ref: https://github.com/OrcaSlicer/OrcaSlicer/pull/11610#discussion_r2607411847
-    panel_printer_bed->Show(bambu || cfg.opt_bool("support_multi_bed_types"));
+    panel_printer_bed->Show(bambu || cfg.opt_bool("support_multi_bed_types") || belt_bed_enabled(cfg));
 
     extruder_dual_sizer->Show(isDual);
 
@@ -3378,17 +3378,14 @@ Sidebar::Sidebar(Plater *parent)
             bed_type_value = 1;
         }
 
-        int bed_type_idx = bed_type_value - 1;
-        p->combo_printer_bed->Select(bed_type_idx);
+        auto selected = std::find(m_cur_combox_bed_types.begin(), m_cur_combox_bed_types.end(), bed_type_value);
+        if (selected == m_cur_combox_bed_types.end())
+            selected = m_cur_combox_bed_types.begin();
+        if (selected != m_cur_combox_bed_types.end())
+            p->combo_printer_bed->Select(int(selected - m_cur_combox_bed_types.begin()));
 
         auto& project_config = wxGetApp().preset_bundle->project_config;
-        /*const t_config_enum_values* keys_map = print_config_def.get("curr_bed_type")->enum_keys_map;
-        BedType bed_type = btCount;
-        for (auto item : *keys_map) {
-            if (item.first == str_bed_type)
-                bed_type = (BedType)item.second;
-        }*/
-        BedType bed_type = (BedType)bed_type_value;
+        const BedType bed_type = selected == m_cur_combox_bed_types.end() ? btPEI : *selected;
         project_config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(bed_type));
 
         /* ORCA THIS PART MOVED TO TITLEBAR
@@ -4149,7 +4146,7 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
     //p->m_staticText_filament_settings->Update();
 
     if (!p->displayed_plate) {
-        if (is_bbl_vendor || cfg.opt_bool("support_multi_bed_types")) {
+        if (is_bbl_vendor || cfg.opt_bool("support_multi_bed_types") || belt_bed_enabled(cfg)) {
             p->combo_printer_bed->Enable();
             // Orca: don't update bed type if loading project
             if (!p->plater->is_loading_project()) {
@@ -4174,14 +4171,14 @@ void Sidebar::update_all_preset_comboboxes(bool update_filament_combos)
                 }
             }
         } else {
-            // m_bed_type_list->SelectAndNotify(btPEI - 1);
+            reset_bed_type_combox_choices(true);
             BedType bed_type = preset_bundle.printers.get_edited_preset().get_default_bed_type(&preset_bundle);
             set_bed_type_accord_combox(bed_type);
             p->combo_printer_bed->Disable();
         }
 
         // ORCA Hide plate selector if not supported by printer
-        p->panel_printer_bed->Show(is_bbl_vendor || cfg.opt_bool("support_multi_bed_types"));
+        p->panel_printer_bed->Show(is_bbl_vendor || cfg.opt_bool("support_multi_bed_types") || belt_bed_enabled(cfg));
     }
 
     // Update the print choosers to only contain the compatible presets, update the dirty flags.
@@ -4296,7 +4293,8 @@ void Sidebar::refresh_plate_presets(bool preset_catalog_changed)
             m_last_combo_bedtype_count = 0;
             reset_bed_type_combox_choices(true);
             p->combo_printer_bed->Enable(bundle.is_bbl_vendor() ||
-                bundle.printers.get_edited_preset().config.opt_bool("support_multi_bed_types"));
+                bundle.printers.get_edited_preset().config.opt_bool("support_multi_bed_types") ||
+                belt_bed_enabled(bundle.printers.get_edited_preset().config));
             wxGetApp().mainframe->show_device();
         }
 
@@ -4392,6 +4390,8 @@ void Sidebar::refresh_plate_presets(bool preset_catalog_changed)
     const auto bed_type = plate->get_bed_type(true);
     for (size_t i = 0; i < bed_labels.size(); ++i) {
         const auto type = BedType(i + 1);
+        if (type == btBelt && !belt_bed_enabled(config))
+            continue;
         const auto& label = bed_labels[i];
         if (type != bed_type && model &&
             std::find(model->not_support_bed_types.begin(), model->not_support_bed_types.end(), label) != model->not_support_bed_types.end())
@@ -4890,36 +4890,25 @@ bool Sidebar::reset_bed_type_combox_choices(bool is_sidebar_init)
             m_cur_image_bed_type = pm->image_bed_type;
         }
     }
-    if (m_last_combo_bedtype_count != 0 && pm) {
-        auto cur_count = (int) BedType::btCount - 1 - pm->not_support_bed_types.size();
-        if (cur_count == m_last_combo_bedtype_count) {//no change
-            return false;
-        }
+    const bool belt = belt_bed_enabled(wxGetApp().preset_bundle->printers.get_edited_preset().config);
+    const auto& labels = print_config_def.get("curr_bed_type")->enum_labels;
+    std::vector<BedType> choices;
+    for (size_t i = 0; i < labels.size(); ++i) {
+        const auto type = BedType(i + 1);
+        if (type == btBelt && !belt)
+            continue;
+        if (pm && std::find(pm->not_support_bed_types.begin(), pm->not_support_bed_types.end(), labels[i]) != pm->not_support_bed_types.end())
+            continue;
+        choices.push_back(type);
     }
-    const ConfigOptionDef *bed_type_def = print_config_def.get("curr_bed_type");
+    if (m_last_combo_bedtype_count != 0 && choices == m_cur_combox_bed_types)
+        return false;
+    if (!pm)
+        m_cur_image_bed_type.clear();
     p->combo_printer_bed->Clear();
-    m_cur_combox_bed_types.clear();
-    if (pm &&bed_type_def && bed_type_def->enum_keys_map) {
-        int index = 0;
-        for (auto item : bed_type_def->enum_labels) {
-            index++;
-            bool find = std::find(pm->not_support_bed_types.begin(), pm->not_support_bed_types.end(), item) != pm->not_support_bed_types.end();
-            if (find) {
-                continue;
-            }
-            m_cur_combox_bed_types.emplace_back(BedType(index));//BedType //btPC =1
-            p->combo_printer_bed->AppendString(_L(item));
-        }
-    }
-    else {
-        m_cur_image_bed_type = "";
-        int index = 0;
-        for (auto item : bed_type_def->enum_labels) {
-            index++;
-            m_cur_combox_bed_types.emplace_back(BedType(index)); // BedType //btPC =1
-            p->combo_printer_bed->AppendString(_L(item));
-        }
-    }
+    m_cur_combox_bed_types = choices;
+    for (BedType type : choices)
+        p->combo_printer_bed->AppendString(_L(labels[type - 1]));
     m_last_combo_bedtype_count = p->combo_printer_bed->GetCount();
     if (!is_sidebar_init) {
         p->plater->get_partplate_list().check_all_plate_local_bed_type(m_cur_combox_bed_types);
@@ -17108,7 +17097,7 @@ void Plater::normalize_bed_types(bool multi_bed_changed)
     const auto &printer_config = preset_bundle.printers.get_edited_preset().config;
 
     const bool supports_multiple_bed_types =
-        preset_bundle.is_bbl_vendor() || printer_config.opt_bool("support_multi_bed_types");
+        preset_bundle.is_bbl_vendor() || printer_config.opt_bool("support_multi_bed_types") || belt_bed_enabled(printer_config);
     // Clear local overrides for single-bed printers.
     const bool overrides_reset = !supports_multiple_bed_types &&
         !p->partplate_list.check_all_plate_local_bed_type({});

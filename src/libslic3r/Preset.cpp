@@ -1384,13 +1384,13 @@ BedType Preset::get_default_bed_type(PresetBundle* preset_bundle)
             std::string str_bed_type = config.opt_string("default_bed_type");
             BedType bed_type;
             if (ConfigOptionEnum<BedType>::from_string(str_bed_type, bed_type) &&
-                bed_type > btDefault && bed_type < btCount) {
+                bed_type > btDefault && bed_type < btCount && (bed_type != btBelt || belt_bed_enabled(config))) {
                 return bed_type;
             }
 
             // Try parsing as integer (legacy format)
             int bed_type_value = atoi(str_bed_type.c_str());
-            if (bed_type_value > 0 && bed_type_value < BedType::btCount) {
+            if (bed_type_value > 0 && bed_type_value < BedType::btCount && (bed_type_value != btBelt || belt_bed_enabled(config))) {
                 return BedType(bed_type_value);
             }
 
@@ -1786,6 +1786,7 @@ static std::vector<std::string> s_Preset_filament_options {/*"filament_colour", 
     "nozzle_temperature", "nozzle_temperature_initial_layer",
     // BBS
     "cool_plate_temp", "textured_cool_plate_temp", "eng_plate_temp", "hot_plate_temp", "textured_plate_temp", "cool_plate_temp_initial_layer", "textured_cool_plate_temp_initial_layer", "eng_plate_temp_initial_layer", "hot_plate_temp_initial_layer", "textured_plate_temp_initial_layer", "supertack_plate_temp_initial_layer", "supertack_plate_temp",
+    "belt_bed_temp_initial_layer", "belt_bed_temp",
     // "bed_type",
     //BBS:temperature_vitrification
     "temperature_vitrification", "reduce_fan_stop_start_freq","dont_slow_down_outer_wall", "slow_down_for_layer_cooling", "fan_min_speed",

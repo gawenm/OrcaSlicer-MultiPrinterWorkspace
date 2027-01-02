@@ -1029,6 +1029,26 @@ TEST_CASE("Selected printer uses its default or saved bed type", "[Preset][Bundl
         CHECK(app_config.get_printer_setting("Test Printer", "curr_bed_type") == std::to_string(static_cast<int>(expected_bed_type)));
     };
 
+    SECTION("Belt printers can restore a saved belt bed") {
+        printer.config.option<ConfigOptionBool>("belt_printer")->value = true;
+        preferred_selection = {"TEST-MODEL", "0.4"};
+        app_config.set_printer_setting("Test Printer", "curr_bed_type", std::to_string(btBelt));
+        expected_bed_type = btBelt;
+        check_bed_type();
+    }
+    SECTION("A stale belt bed selection falls back to the regular printer default") {
+        preferred_selection = {"TEST-MODEL", "0.4"};
+        app_config.set_printer_setting("Test Printer", "curr_bed_type", std::to_string(btBelt));
+        expected_bed_type = btEP;
+        check_bed_type();
+    }
+    SECTION("Belt printers accept a symbolic belt bed default") {
+        printer.config.option<ConfigOptionBool>("belt_printer")->value = true;
+        printer.config.option<ConfigOptionString>("default_bed_type")->value = "Belt Bed";
+        preferred_selection = {"TEST-MODEL", "0.4"};
+        expected_bed_type = btBelt;
+        check_bed_type();
+    }
     SECTION("New printer uses its symbolic default") {
         expected_bed_type = btEP;
         preferred_selection = {"TEST-MODEL", "0.4"};

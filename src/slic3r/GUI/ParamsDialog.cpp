@@ -76,7 +76,8 @@ ParamsDialog::ParamsDialog(wxWindow * parent)
             auto &preset_bundle = *wxGetApp().preset_bundle;
             const bool supports_multiple_bed_types = preset_bundle.is_bbl_vendor() ||
                 preset_bundle.printers.get_edited_preset().config.opt_bool("support_multi_bed_types");
-            if (m_initial_multi_bed_types != supports_multiple_bed_types)
+            if (m_initial_multi_bed_types != supports_multiple_bed_types ||
+                m_initial_belt != belt_bed_enabled(preset_bundle.printers.get_edited_preset().config))
                 wxGetApp().plater()->normalize_bed_types(true);
         }
 
@@ -104,6 +105,7 @@ void ParamsDialog::Popup()
             // Remember the initial capability and compare it when the dialog closes.
             // Bambu profiles support multiple bed types even when this option is unset.
             auto &preset_bundle = *wxGetApp().preset_bundle;
+            m_initial_belt = belt_bed_enabled(preset_bundle.printers.get_edited_preset().config);
             m_initial_multi_bed_types = preset_bundle.is_bbl_vendor() ||
                 preset_bundle.printers.get_edited_preset().config.opt_bool("support_multi_bed_types");
         }

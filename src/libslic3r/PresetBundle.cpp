@@ -4102,7 +4102,8 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
         BedType bed_type = selected_printer.get_default_bed_type(this);
         const std::string saved_bed_type = config.get_printer_setting(selected_printer.name, "curr_bed_type");
         const int saved_bed_type_value = atoi(saved_bed_type.c_str());
-        if (saved_bed_type_value > btDefault && saved_bed_type_value < btCount)
+        if (saved_bed_type_value > btDefault && saved_bed_type_value < btCount &&
+            (saved_bed_type_value != btBelt || belt_bed_enabled(selected_printer.config)))
             bed_type = static_cast<BedType>(saved_bed_type_value);
         project_config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(bed_type));
         config.set("curr_bed_type", std::to_string(static_cast<int>(bed_type)));

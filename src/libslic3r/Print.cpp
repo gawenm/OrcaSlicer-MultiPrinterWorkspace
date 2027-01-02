@@ -336,6 +336,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "internal_solid_infill_acceleration",
         // BBS
         "supertack_plate_temp_initial_layer",
+        "belt_bed_temp_initial_layer",
         "cool_plate_temp_initial_layer",
         "textured_cool_plate_temp_initial_layer",
         "eng_plate_temp_initial_layer",
@@ -535,6 +536,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "nozzle_temperature"
             // BBS
             || opt_key == "supertack_plate_temp"
+            || opt_key == "belt_bed_temp"
             || opt_key == "cool_plate_temp"
             || opt_key == "textured_cool_plate_temp"
             || opt_key == "eng_plate_temp"
@@ -3016,6 +3018,15 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 
     const ConfigOptionDef* bed_type_def = print_config_def.get("curr_bed_type");
     assert(bed_type_def != nullptr);
+
+    if (m_config.curr_bed_type.value == btBelt && !m_config.belt_printer.value)
+        return {L("Belt Bed requires a printer with belt printing enabled."), nullptr, "curr_bed_type"};
+
+    if (m_config.curr_bed_type.value == btBelt) {
+        for (unsigned int id : extruders)
+            if (m_config.belt_bed_temp_initial_layer.get_at(id) == 0 || m_config.belt_bed_temp.get_at(id) == 0)
+                return {L("Set both Belt Bed temperatures for each filament before slicing."), nullptr, "belt_bed_temp_initial_layer"};
+    }
 
     // ORCA: check if bed type is compatible with all selected filaments
     if (is_BBL_printer() || m_config.support_multi_bed_types.value) {

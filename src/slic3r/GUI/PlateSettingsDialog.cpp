@@ -450,13 +450,15 @@ PlateSettingsDialog::PlateSettingsDialog(wxWindow* parent, const wxString& title
     m_bed_type_choice->AppendString(profile ? _L("Use printer profile bed type") : _L("Same as Global Plate Type"));
     const auto& labels = print_config_def.get("curr_bed_type")->enum_labels;
     for (size_t i = 0; i < labels.size(); ++i) {
+        if (BedType(i + 1) == btBelt && !belt_bed_enabled(printer_config))
+            continue;
         if (model && std::find(model->not_support_bed_types.begin(), model->not_support_bed_types.end(), labels[i])
                          != model->not_support_bed_types.end())
             continue;
         m_bed_type_choice->AppendString(_L(labels[i]));
         m_cur_combox_bed_types.emplace_back(BedType(i + 1));
     }
-    m_bed_type_choice->Enable(is_bambu || (multi_bed && multi_bed->value));
+    m_bed_type_choice->Enable(is_bambu || belt_bed_enabled(printer_config) || (multi_bed && multi_bed->value));
 
     wxStaticText* m_bed_type_txt = new wxStaticText(this, wxID_ANY, _L("Bed type"));
     m_bed_type_txt->SetFont(Label::Body_14);

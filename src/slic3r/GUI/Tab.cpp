@@ -5061,6 +5061,12 @@ void TabFilament::build()
         optgroup->append_line(line);
 
         optgroup = page->new_optgroup(L("Bed temperature"), L"param_bed_temp");
+        line = { L("Belt Bed"), L("Set the belt temperature for this filament. A value of 0 marks it as unsupported.") };
+        line.label_path = "material_temperatures#bed";
+        line.append_option(optgroup->get_option("belt_bed_temp_initial_layer"));
+        line.append_option(optgroup->get_option("belt_bed_temp"));
+        optgroup->append_line(line);
+
         line = { L("Cool Plate (SuperTack)"),
                  L("Bed temperature when the Cool Plate SuperTack is installed. A value of 0 means the filament does not support printing on the Cool Plate SuperTack.") };
         line.label_path = "material_temperatures#bed";
@@ -5455,6 +5461,8 @@ void TabFilament::toggle_options()
                                            bed_temp_keys.end() ||
                                        is_BBL_printer || printer_cfg.opt_bool("support_multi_bed_types");
 
+        toggle_line("belt_bed_temp_initial_layer", belt_bed_enabled(printer_cfg), -1,
+            _L("Enable belt printing in the printer profile to show belt temperatures."));
         for (const auto& key : bed_temp_keys)
         {
             toggle_line(key, support_multi_bed_types || bed_temp_1st_layer_key == key, -1,
